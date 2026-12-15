@@ -14,6 +14,7 @@
   ferry done TICKET [--force]                after merge: mark the ticket finished
   ferry cleanup TICKET [--force]             remove worktree, branch, private bundle; archive state
   ferry queue                                show the shared queue (when runner.queue is on)
+  ferry demo [on|off]                        see the dashboard with made-up tickets
   ferry setup                                interactive first-run wizard (writes ferry.json)
   ferry init [--profile generic|docker-staging]   write ferry.json from an example
   ferry doctor                               check prerequisites
@@ -39,7 +40,7 @@ from string import Template
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ferry_common import (  # noqa: E402
-    PROTECTED_BRANCHES, ROOT, atlassian_tools, config_path, dep_files_changed, git, is_ticket, load_config,
+    PROTECTED_BRANCHES, ROOT, atlassian_tools, config_path, source_for, sources, dep_files_changed, git, is_ticket, load_config,
     merge_base, pid_alive, read_state, run, ticket_dir,
 )
 
@@ -137,6 +138,8 @@ class Ticket:
         self.write(name, json.dumps(data, indent=2))
 
     def worker_alive(self):
+        if self.s.get("demo"):  # demo data: "running" tickets have no real worker
+            return self.s.get("state") not in TERMINAL and self.s.get("state") != "PAUSED_USAGE_LIMIT"
         pid = self.s.get("worker_pid")
         if not pid_alive(pid):
             return False
@@ -346,8 +349,9 @@ def answers_block(t):
 
 def step_fetching_context(t):
     if not t.path("context.json").exists():
-        t.event(f"Fetching {TRACKER['label']} context")
-        ctx, _ = claude(t, "context", prompt("context", ticket=t.key, cloud_id=TRACKER["cloud_id"]),
+        src = source_for(cfg, t.key)
+        t.event(f"Fetching {src['label']} context")
+        ctx, _ = claude(t, "context", prompt("context", ticket=t.key, cloud_id=src["cloud_id"], tracker_label=src["label"]),
                         kind="context", out_schema="context", max_turns=12, timeout=900)
         if (ctx.get("key") or "").upper() != t.key:
             raise ClaudeError(f"context: fetched {ctx.get('key')!r} instead of {t.key}")
@@ -367,7 +371,7 @@ def step_fetching_context(t):
 
 def render_context(t, ctx):
     out = [f"# {t.key}: {ctx.get('summary', '')}", "",
-           f"- Link: {TRACKER['site']}/browse/{t.key}",
+           f"- Link: {source_for(cfg, t.key)['site']}/browse/{t.key}",
            f"- Type: {ctx.get('issue_type', '')} · Status: {ctx.get('status', '')} · Priority: {ctx.get('priority', '')}"]
     if ctx.get("parent"):
         out.append(f"- Parent: {ctx['parent'].get('key', '')} {ctx['parent'].get('summary', '')}")
@@ -854,7 +858,8 @@ def pr_body(t):
     notes.append(f"- Claude Code implementation, {review_runs} independent review round(s). "
                  "Not approved or merged automatically.")
     return public_text(t, "\n".join([
-        f"## {TRACKER['label']}", "", f"[{t.key}]({TRACKER['site']}/browse/{t.key}): {ctx.get('summary', '')}", "",
+        f"## {source_for(cfg, t.key)['label']}", "",
+        f"[{t.key}]({source_for(cfg, t.key)['site']}/browse/{t.key}): {ctx.get('summary', '')}", "",
         "## Summary", "", (impl.get("summary") or "").strip(), "",
         "## Implementation", "", (impl.get("implementation_notes") or "").strip(), "",
         "## Testing", "", *testing, "",
@@ -1457,6 +1462,25 @@ def cmd_setup(args):
     os.execv(sys.executable, [sys.executable, str(ROOT / "ferry"), "doctor"])
 
 
+def cmd_demo(args):
+    """`ferry demo` shows the dashboard on made-up data; `ferry demo on|off` switches every command and the widget."""
+    import ferry_demo
+    from ferry_common import DEMO_MARKER
+    if args.mode == "on":
+        DEMO_MARKER.parent.mkdir(parents=True, exist_ok=True)
+        DEMO_MARKER.write_text("")
+        print("✓ Demo mode on: the bar widget and the dashboard show demo tickets. `ferry demo off` to leave.")
+    elif args.mode == "off":
+        DEMO_MARKER.unlink(missing_ok=True)
+        print("✓ Demo mode off.")
+    elif args.mode == "status":
+        print("demo mode: " + ("on" if DEMO_MARKER.exists() else "off"))
+    else:
+        ferry_demo.seed()
+        os.environ["FERRY_DEMO"] = "1"
+        os.execv(str(ROOT / "bin" / "ferry-tui"), ["ferry-tui"])
+
+
 def cmd_doctor(_args):
     ok = True
 
@@ -1485,7 +1509,7 @@ def cmd_doctor(_args):
               RUNNER.get("start_hint") or "start the container")
     check("systemd-run available (detached workers)", shutil.which("systemd-run"), "workers fall back to setsid")
     env = {**os.environ, "CLAUDE_CONFIG_DIR": cfg["claude_config_dir"]}
-    if TRACKER["type"] == "jira":
+    if any(src["type"] == "jira" for src in sources(cfg)) or TRACKER["type"] == "jira":
         mcp = run(["claude", "mcp", "list"], check=False, env=env, timeout=90)
         check("Atlassian connector connected", re.search(r"Atlassian.*Connected", mcp.stdout or ""),
               "connect Atlassian in claude.ai settings → Connectors")
@@ -1502,7 +1526,7 @@ def main():
         work(argv[1])
         return
     commands = {"start", "status", "logs", "open", "respond", "resume", "stop", "pr", "done", "cleanup", "queue",
-                "doctor", "init", "setup", "tui"}
+                "doctor", "init", "setup", "tui", "demo"}
     if argv and argv[0] not in commands and not argv[0].startswith("-"):
         argv = ["start", *argv]
     ap = argparse.ArgumentParser(prog="ferry", description=__doc__,
@@ -1542,6 +1566,8 @@ def main():
     p.add_argument("--force", action="store_true")
     sub.add_parser("queue")
     sub.add_parser("doctor")
+    p = sub.add_parser("demo", help="see the dashboard with made-up tickets")
+    p.add_argument("mode", nargs="?", choices=["on", "off", "status"], help="on/off: also switch the bar widget")
     p = sub.add_parser("setup", help="interactive first-run wizard")
     p.add_argument("--force", action="store_true", help="overwrite an existing ferry.json without asking")
     p = sub.add_parser("init", help="write ferry.json from an example profile")
@@ -1559,7 +1585,9 @@ def main():
         else:
             ap.print_help()
             return
-    if not cfg["_configured"] and args.cmd not in ("setup", "init", "doctor", "status"):
+    if cfg.get("_demo") and args.cmd not in ("status", "queue", "tui", "demo", "logs"):
+        sys.exit("Demo mode is on: nothing is changed. Leave it with `ferry demo off`.")
+    if not cfg["_configured"] and args.cmd not in ("setup", "init", "doctor", "status", "demo"):
         sys.exit("Ferry is not configured yet. Run `ferry setup` (or `ferry init` to edit a file by hand).")
     if args.cmd == "queue":
         sys.exit(subprocess.call([FERRY_RUN, "queue"]))
@@ -1568,7 +1596,7 @@ def main():
         return
     {"start": cmd_start, "status": cmd_status, "logs": cmd_logs, "open": cmd_open, "respond": cmd_respond,
      "resume": cmd_resume, "stop": cmd_stop, "pr": cmd_pr, "done": cmd_done, "cleanup": cmd_cleanup,
-     "doctor": cmd_doctor, "init": cmd_init, "setup": cmd_setup}[args.cmd](args)
+     "doctor": cmd_doctor, "init": cmd_init, "setup": cmd_setup, "demo": cmd_demo}[args.cmd](args)
 
 
 if __name__ == "__main__":

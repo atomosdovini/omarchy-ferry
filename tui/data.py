@@ -114,6 +114,8 @@ def progress_bar(state, width=10):
 
 
 def worker_alive(state, proc="/proc"):
+    if (state or {}).get("demo"):
+        return state.get("state") not in TERMINAL and state.get("state") != "PAUSED_USAGE_LIMIT"
     pid = (state or {}).get("worker_pid")
     if not pid_alive(pid):
         return False

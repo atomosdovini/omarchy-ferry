@@ -117,8 +117,25 @@ def mark_known(tickets, states):
 
 
 async def fetch_sprint(cfg):
-    if cfg["tracker"]["type"] != "jira" or not cfg["tracker"].get("cloud_id"):
-        raise SprintError("Set tracker.cloud_id in ferry.json (the sprint picker reads from Jira).")
+    """Your sprint tickets from every Jira source (one read-only call each); errors only if none can be read."""
+    from ferry_common import sources
+    jira = [src for src in sources(cfg) if src["type"] == "jira" and src["cloud_id"]]
+    if not jira:
+        raise SprintError("No Jira source yet. Add one in settings (S), or set tracker.cloud_id in ferry.json.")
+    tickets, errors = [], []
+    for src in jira:
+        try:
+            tickets += await fetch_source(cfg, src)
+        except SprintError as e:
+            errors.append(f"{src['name']}: {e}")
+    if errors and not tickets:
+        raise SprintError("; ".join(errors))
+    return tickets
+
+
+async def fetch_source(cfg, src):
+    cfg = {**cfg, "tracker": {**cfg["tracker"], **{k: src[k] for k in ("label", "cloud_id", "site") if src.get(k)},
+                              "sprint_jql": src.get("sprint_jql") or cfg["tracker"]["sprint_jql"]}}
     cmd = build_command(cfg)
     try:
         proc = await asyncio.create_subprocess_exec(

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -50,6 +51,10 @@ DEFAULTS = {
         "sprint_jql": "assignee = currentUser() AND sprint in openSprints() AND statusCategory != Done "
                       "ORDER BY priority DESC, rank",
     },
+    # Where tickets come from. Empty = the single `tracker` above. Each: {"name", "type": "jira", "site", "cloud_id",
+    # "ticket_pattern" (optional, defaults to the global one), "sprint_jql" (optional)}. A ticket is fetched from the
+    # first source whose ticket_pattern matches its key.
+    "sources": [],
     "max_concurrent": 3,
     "models": {"context": "haiku", "implement": "opus", "review": "opus", "pr_review": "sonnet"},
     "effort": {"implement": "high", "review": "high", "pr_review": "medium"},
@@ -123,7 +128,18 @@ def config_path():
     return CONFIG_HOME / "ferry.json"
 
 
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "ferry"
+DEMO_MARKER = STATE_HOME / "demo-on"
+
+
+def demo_active():
+    return bool(os.environ.get("FERRY_DEMO")) or DEMO_MARKER.exists()
+
+
 def load_config():
+    if demo_active():
+        import ferry_demo
+        return ferry_demo.demo_config()
     cfg = copy.deepcopy(DEFAULTS)
     path = config_path()
     if path.exists():
@@ -154,7 +170,8 @@ def git(args, cwd, check=True):
 
 
 def is_ticket(key, cfg):
-    return bool(re.match(cfg["ticket_pattern"], key or ""))
+    patterns = [cfg["ticket_pattern"]] + [src["ticket_pattern"] for src in sources(cfg) if src["ticket_pattern"]]
+    return any(re.match(pat, key or "") for pat in patterns)
 
 
 def ticket_dir(cfg, ticket):
@@ -189,3 +206,137 @@ def dep_files_changed(cwd, base, files):
     mb = merge_base(cwd, base)
     result = run(["git", "diff", "--quiet", mb, "--", *files], cwd=cwd, check=False)
     return result.returncode != 0
+
+
+# ---- sources and accounts ------------------------------------------------
+
+def sources(cfg):
+    """The configured ticket sources, normalised. Falls back to the legacy single `tracker`."""
+    tracker = cfg.get("tracker") or {}
+    raw = list(cfg.get("sources") or [])
+    if not raw and (tracker.get("site") or tracker.get("cloud_id")):
+        raw = [{}]
+    out = []
+    for item in raw:
+        src = {"type": "jira", "label": tracker.get("label", "Jira"), "site": "", "cloud_id": "",
+               "sprint_jql": tracker.get("sprint_jql", ""), "ticket_pattern": ""}
+        if not item.get("site") and not item.get("cloud_id"):
+            src.update(site=tracker.get("site", ""), cloud_id=tracker.get("cloud_id", ""))
+        src.update(item)
+        src["name"] = src.get("name") or host_of(src["site"]) or src["label"]
+        out.append(src)
+    return out
+
+
+def source_for(cfg, key):
+    """The source a ticket belongs to: first whose ticket_pattern matches, else the first source, else `tracker`."""
+    srcs = sources(cfg)
+    for src in srcs:
+        if src["ticket_pattern"] and re.match(src["ticket_pattern"], key):
+            return src
+    if srcs:
+        return srcs[0]
+    return {"type": "jira", "name": "Jira", "label": "Jira", "site": "", "cloud_id": "", "sprint_jql": "",
+            "ticket_pattern": ""}
+
+
+def host_of(url):
+    m = re.match(r"^(?:https?://)?([^/\s]+)", url or "")
+    return m.group(1) if m else ""
+
+
+def normalize_site(url):
+    """'acme.atlassian.net' / 'https://acme.atlassian.net/jira/x' -> 'https://acme.atlassian.net'. '' if not a host."""
+    host = host_of((url or "").strip())
+    if not re.match(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(:\d+)?$", host):
+        return ""
+    return "https://" + host
+
+
+def resolve_cloud_id(site, timeout=8):
+    """Atlassian publishes a site's cloud id at /_edge/tenant_info (no login). '' when it can't be read."""
+    site = normalize_site(site)
+    if not site:
+        return ""
+    try:
+        with urllib.request.urlopen(site + "/_edge/tenant_info", timeout=timeout) as r:
+            return str(json.loads(r.read(4096).decode()).get("cloudId") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def update_config_file(mutate):
+    """Apply `mutate(dict)` to ferry.json (created if missing) and write it back. Returns the path."""
+    path = config_path()
+    data = json.loads(path.read_text()) if path.exists() else {}
+    mutate(data)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return path
+
+
+def claude_account(cfg):
+    """Who the headless sessions run as, from the config dir's .claude.json: {email, org, plan, dir}."""
+    d = Path(cfg["claude_config_dir"]).expanduser()
+    info = {"email": "", "org": "", "plan": "", "dir": str(d)}
+    try:
+        acct = json.loads((d / ".claude.json").read_text()).get("oauthAccount") or {}
+    except (OSError, ValueError):
+        return info
+    info["email"] = acct.get("emailAddress", "")
+    org = acct.get("organizationName", "")
+    info["org"] = "" if org.endswith("Organization") and info["email"] in org else org
+    tier = (acct.get("organizationRateLimitTier") or acct.get("userRateLimitTier") or "").lower()
+    m = re.search(r"max_?(\d+)x", tier)
+    info["plan"] = (f"Max {m.group(1)}x" if m else "Max" if "max" in tier else "Pro" if "pro" in tier
+                    else "Team" if "team" in tier else "Enterprise" if "enterprise" in tier else "")
+    return info
+
+
+def gh_account(timeout=6):
+    try:
+        r = subprocess.run(["gh", "api", "user", "-q", ".login"], text=True, capture_output=True, timeout=timeout)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def claude_dirs():
+    """Claude Code config dirs found in $HOME that are logged in."""
+    return [str(p) for p in sorted(Path.home().glob(".claude*")) if (p / ".claude.json").exists()]
+
+
+def _raw_source(src):
+    return {k: src[k] for k in ("name", "type", "label", "site", "cloud_id", "ticket_pattern", "sprint_jql") if src.get(k)}
+
+
+def add_source(cfg, site, ticket_prefix=""):
+    """Persist a new Jira source (the current effective sources are kept). Returns (source, cloud_id_found)."""
+    site = normalize_site(site)
+    if not site:
+        raise ValueError("That doesn't look like a site address (e.g. https://your-team.atlassian.net).")
+    if any(src["site"] == site for src in sources(cfg)):
+        raise ValueError(f"{host_of(site)} is already a source.")
+    cloud = resolve_cloud_id(site)
+    new = {"name": host_of(site), "type": "jira", "site": site, "cloud_id": cloud}
+    prefix = re.sub(r"[^A-Za-z0-9]", "", ticket_prefix).upper()
+    if prefix:
+        new["ticket_pattern"] = rf"^{prefix}-\d+$"
+    keep = [_raw_source(src) for src in sources(cfg)]
+    update_config_file(lambda d: d.__setitem__("sources", keep + [new]))
+    return new, bool(cloud)
+
+
+def remove_source(cfg, index):
+    keep = [_raw_source(src) for src in sources(cfg)]
+    gone = keep.pop(index)
+    update_config_file(lambda d: d.__setitem__("sources", keep))
+    return gone
+
+
+def tilde(path):
+    p = Path(path).expanduser()
+    try:
+        return "~/" + str(p.relative_to(Path.home()))
+    except ValueError:
+        return str(p)

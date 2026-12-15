@@ -103,6 +103,25 @@ to Tokyo Night.
 `p` PR · `x` done (after merge) · `d` discard ticket · `D` discard all (both `cleanup --force`, typed confirmation) · `1-4` tabs ·
 `f` fullscreen tabs · `Ctrl+R`/`F5` refresh everything · `R` refresh one panel · `?` help · `Tab` switch pane on narrow terminals · `q` quit.
 
+## Settings, accounts and sources
+
+The strip under the title shows who ferry works as and where tickets come from:
+
+```
+claude you@example.com · Max 5x   github you   tickets from ● acme.atlassian.net 6  ● studio.atlassian.net 2     ⚙ settings S
+```
+
+Press `S` (or click ⚙ settings) to switch the Claude account (any logged-in `~/.claude*` directory), see the GitHub
+login, and **add or remove ticket sources**: paste a Jira site URL and ferry reads its cloud id for you; an optional key
+prefix (`WEB`) routes tickets like `WEB-123` to that source. Several sources can be active at once; the sprint picker
+lists your tickets from all of them. Changes are saved to `ferry.json`.
+
+## Demo
+
+`ferry demo` opens the dashboard on made-up tickets from two sources (nothing is read or written). `ferry demo on`
+switches the bar widget and every read command to the demo data too, `ferry demo off` goes back; while it is on,
+commands that would change anything refuse to run.
+
 ## Bar widget
 
 Counts per group (running ▸, needs input ◆, ready ✓, stalled or failed ▲); hover lists the tickets; click opens the

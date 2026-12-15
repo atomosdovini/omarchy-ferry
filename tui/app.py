@@ -20,6 +20,7 @@ from textual.widgets.option_list import Option
 from textual.widgets.selection_list import Selection
 
 from . import theme
+import ferry_common as fc
 from .sprint import SprintError, fetch_sprint, mark_known
 from .data import (
     STAGES, LogTail, TicketView, age, artifact_mtime, latest_review_name, load_config_for_tui, load_tickets,
@@ -341,6 +342,95 @@ class HelpModal(ModalScreen):
             yield Static(Group(table, note))
 
 
+class InputModal(ModalScreen):
+    """One line of text; dismisses with the text (possibly empty) or None on Esc."""
+
+    BINDINGS = [Binding("escape", "dismiss(None)", "Cancel")]
+
+    def __init__(self, title, hint="", placeholder="", value=""):
+        super().__init__()
+        self.title_text, self.hint, self.placeholder, self.value = title, hint, placeholder, value
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal"):
+            yield Static(f"[b]{escape(self.title_text)}[/]")
+            if self.hint:
+                yield Static(Text(self.hint, DIM))
+            yield Input(value=self.value, placeholder=self.placeholder)
+            yield Static(f"[{DIM}]Enter confirm · Esc cancel[/]")
+
+    def on_mount(self):
+        self.query_one(Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted):
+        self.dismiss(event.value.strip())
+
+
+class SettingsModal(ModalScreen):
+    """Accounts and ticket sources. Dismisses with an action tuple for the app to carry out, or None."""
+
+    BINDINGS = [
+        Binding("escape,S,q", "dismiss(None)", "Close"),
+        Binding("d,delete", "remove", "Remove source"),
+    ]
+
+    def __init__(self, cfg, accounts):
+        super().__init__()
+        self.cfg, self.accounts = cfg, accounts
+
+    def rows(self):
+        a, rows = self.accounts, []
+        claude = a.get("claude") or {}
+        who = claude.get("email") or "not signed in"
+        plan = f" · {claude['plan']}" if claude.get("plan") else ""
+        org = f" · {claude['org']}" if claude.get("org") else ""
+        rows.append(Option(Text("ACCOUNTS", f"bold {MUTED}"), disabled=True))
+        rows.append(Option(Text.assemble(("  claude   ", DIM), (who, FG), (plan + org, MUTED),
+                                         (f"   {fc.tilde(claude.get('dir', ''))}" if claude.get("dir") else "", DIM),
+                                         ("   ⏎ switch", ACCENT)), id="claude"))
+        rows.append(Option(Text.assemble(("  github   ", DIM), (a.get("github") or "not signed in", FG),
+                                         ("" if a.get("github") else "   run: gh auth login", DIM)), disabled=True))
+        rows.append(Option(Text(""), disabled=True))
+        rows.append(Option(Text("TICKET SOURCES", f"bold {MUTED}"), disabled=True))
+        for i, src in enumerate(fc.sources(self.cfg)):
+            ok = bool(src["cloud_id"])
+            rows.append(Option(Text.assemble(
+                ("  ● " if ok else "  ○ ", TONES["ok"] if ok else TONES["warn"]), (f"{src['name']:<28}", FG),
+                (src["type"], MUTED), (f"   {src['ticket_pattern']}" if src["ticket_pattern"] else "   all keys", DIM),
+                ("" if ok else "   no cloud id: remove and add again", TONES["warn"])), id=f"src:{i}"))
+        if not fc.sources(self.cfg):
+            rows.append(Option(Text("  none yet", DIM), disabled=True))
+        rows.append(Option(Text("  + Add a source (paste its URL)", f"bold {ACCENT}"), id="add"))
+        return rows
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal"):
+            yield Static(Text("Settings", "bold"))
+            yield OptionList(*self.rows(), id="settings-list")
+            yield Static(Text("⏎ select · d remove the highlighted source · Esc close", DIM))
+            if self.cfg.get("_demo"):
+                yield Static(Text("Demo data: changes are not saved.", TONES["warn"]))
+
+    def on_mount(self):
+        ol = self.query_one("#settings-list", OptionList)
+        ol.focus()
+        ol.highlighted = next((i for i, o in enumerate(self.rows()) if o.id == "add"), 0)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected):
+        self.dismiss((event.option.id,))
+
+    def action_remove(self):
+        ol = self.query_one("#settings-list", OptionList)
+        opt = ol.get_option_at_index(ol.highlighted) if ol.highlighted is not None else None
+        if opt and str(opt.id).startswith("src:"):
+            self.dismiss(("remove", int(str(opt.id)[4:])))
+
+
+class SettingsButton(Static):
+    def on_click(self):
+        self.app.action_settings()
+
+
 class TvTui(App):
     TITLE = "ferry"
     ENABLE_COMMAND_PALETTE = False
@@ -352,6 +442,10 @@ class TvTui(App):
     #header {{ height: 1; background: {DEEP}; padding: 0 1; }}
     #header-left {{ width: 1fr; }}
     #header-right {{ width: auto; }}
+    #accounts {{ height: 1; background: {DEEP}; padding: 0 1; }}
+    #accounts-left {{ width: 1fr; }}
+    #accounts-right {{ width: auto; }}
+    #accounts-right:hover {{ background: {RAISED}; }}
     #body {{ height: 1fr; padding: 0 1; }}
     #left {{ width: 46; border: round {BORDER}; background: {BG}; }}
     #left:focus-within {{ border: round {ACCENT}; }}
@@ -384,6 +478,9 @@ class TvTui(App):
     .modal-scroll {{ height: auto; max-height: 18; margin: 1 0; }}
     .modal Input {{ margin: 1 0; }}
     .modal OptionList {{ background: {SURFACE}; border: none; margin: 1 0; height: auto; max-height: 14; }}
+    .modal OptionList > .option-list--option-highlighted {{ background: {RAISED}; text-style: none; }}
+    .modal OptionList:focus > .option-list--option-highlighted {{ background: {RAISED}; text-style: none; }}
+    .modal OptionList > .option-list--option-disabled {{ color: {DIM}; }}
     .narrow #left {{ width: 1fr; }}
     .narrow #right {{ display: none; margin-left: 0; }}
     .narrow.show-detail #left {{ display: none; }}
@@ -393,6 +490,7 @@ class TvTui(App):
         Binding("j,down", "move(1)", "Down", show=False),
         Binding("k,up", "move(-1)", "Up", show=False),
         Binding("n", "sprint", "Sprint"),
+        Binding("S", "settings", "Settings"),
         Binding("a", "answer", "Answer"),
         Binding("A", "answer_text", "Type answer", show=False),
         Binding("r", "resume", "Resume"),
@@ -426,6 +524,7 @@ class TvTui(App):
         self.sprint_fetch = lambda: fetch_sprint(self.cfg)  # replaced in tests
         self._row_keys: list[str] = []
         self._artifact_seen: dict = {}
+        self.accounts: dict = {}
 
     def q(self, selector, widget_type=None):
         """Query the main screen, even while a modal is on top (timers keep updating the dashboard)."""
@@ -435,6 +534,9 @@ class TvTui(App):
         with Horizontal(id="header"):
             yield Static(id="header-left")
             yield Static(id="header-right")
+        with Horizontal(id="accounts"):
+            yield Static(id="accounts-left")
+            yield SettingsButton(Text.assemble(("⚙ settings ", MUTED), ("S", f"bold {ACCENT}")), id="accounts-right")
         with Horizontal(id="body"):
             with Vertical(id="left"):
                 yield OptionList(id="tickets")
@@ -461,10 +563,116 @@ class TvTui(App):
         self.set_interval(POLL_SECONDS, self.refresh_data)
         self.set_interval(SPIN_SECONDS, self.tick)
         self.set_interval(QUEUE_SECONDS, self.refresh_queue)
+        self.load_accounts()
         self.theme_stamp = theme.theme_stamp()
         self.set_interval(2.0, self.check_theme)
         self.refresh_queue()
         self.on_resize()
+
+    def load_accounts(self):
+        """Who the sessions run as (Claude + GitHub) and where tickets come from; the gh call runs off the UI thread."""
+        if self.cfg.get("_demo"):
+            self.accounts = dict(self.cfg["_demo_accounts"])
+            self.render_accounts()
+            return
+        self.accounts = {"claude": fc.claude_account(self.cfg), "github": self.accounts.get("github", "")}
+        self.render_accounts()
+
+        async def github():
+            login = await asyncio.to_thread(fc.gh_account)
+            if login != self.accounts.get("github"):
+                self.accounts["github"] = login
+                self.render_accounts()
+        self.run_worker(github(), exclusive=True, group="accounts")
+
+    @tolerant
+    def render_accounts(self):
+        a = self.accounts
+        claude = a.get("claude") or {}
+        t = Text()
+        t.append("claude ", DIM)
+        t.append(claude.get("email") or "not signed in", FG if claude.get("email") else TONES["warn"])
+        if claude.get("plan"):
+            t.append(f" · {claude['plan']}", MUTED)
+        t.append("   github ", DIM)
+        t.append(a.get("github") or "—", FG if a.get("github") else DIM)
+        srcs = fc.sources(self.cfg)
+        t.append("   tickets from ", DIM)
+        if not srcs:
+            t.append("no source yet (S)", TONES["warn"])
+        for i, src in enumerate(srcs):
+            n = sum(1 for v in self.views if fc.source_for(self.cfg, v.key)["name"] == src["name"])
+            t.append(("" if i == 0 else "  ") + "● ", TONES["ok"] if src["cloud_id"] else TONES["warn"])
+            t.append(src["name"], FG)
+            t.append(f" {n}", MUTED)
+        self.q("#accounts-left", Static).update(t)
+
+    def action_settings(self):
+        if isinstance(self.screen, ModalScreen):
+            return
+        self.push_screen(SettingsModal(self.cfg, self.accounts), self.settings_done)
+
+    def settings_done(self, result):
+        if not result:
+            return
+        action = result[0]
+        if self.cfg.get("_demo"):
+            self.notify("Demo data: settings are not saved. Leave with `ferry demo off`.", severity="warning")
+            return self.action_settings()
+        if action == "add":
+            self.push_screen(InputModal("Add a ticket source", "Paste the address of your Jira site.",
+                                        "https://your-team.atlassian.net"), self.source_url)
+        elif action == "claude":
+            dirs = fc.claude_dirs()
+            if len(dirs) < 2:
+                self.notify("Only one Claude account found (" + (fc.tilde(dirs[0]) if dirs else "none") +
+                            "). Log in with CLAUDE_CONFIG_DIR=<dir> claude to add another.", severity="warning", timeout=8)
+                return self.action_settings()
+            choices = [(f"{fc.claude_account({'claude_config_dir': d})['email'] or 'not signed in'}   {fc.tilde(d)}", d)
+                       for d in dirs]
+            self.push_screen(ChoiceModal("Claude account for ferry's sessions", choices), self.claude_picked)
+        elif action == "remove":
+            gone = fc.remove_source(self.cfg, result[1])
+            self.notify(f"Removed {gone['name']}")
+            self.reload_config()
+            self.action_settings()
+        else:
+            self.action_settings()
+
+    def source_url(self, url):
+        if not url:
+            return self.action_settings()
+        self.push_screen(InputModal("Ticket key prefix (optional)",
+                                    "Routes tickets like WEB-123 to this source. Enter to accept any key.", "WEB"),
+                         lambda prefix: self.add_source(url, prefix))
+
+    def add_source(self, url, prefix):
+        if prefix is None:
+            return self.action_settings()
+
+        async def work():
+            try:
+                src, found = await asyncio.to_thread(fc.add_source, self.cfg, url, prefix)
+            except ValueError as e:
+                self.notify(str(e), severity="error")
+            else:
+                self.notify(f"Added {src['name']}" + ("" if found else " (couldn't read its cloud id; the sprint picker needs one)"),
+                            severity="information" if found else "warning", timeout=6)
+            self.reload_config()
+            self.action_settings()
+        self.notify("Reading the site…", timeout=2)
+        self.run_worker(work(), group="source")
+
+    def claude_picked(self, directory):
+        if directory:
+            fc.update_config_file(lambda d: d.__setitem__("claude_config_dir", fc.tilde(directory)))
+            self.notify("Claude account switched for new sessions")
+            self.reload_config()
+        self.action_settings()
+
+    def reload_config(self):
+        self.cfg = load_config_for_tui()
+        self.load_accounts()
 
     def check_theme(self):
         """Omarchy theme switched: leave with RESTART so ferry-tui relaunches in the new colours."""
@@ -523,6 +731,7 @@ class TvTui(App):
             if count:
                 left.append(f"   {GLYPHS[tone]} {count}" + ("" if self.has_class("narrow") else f" {label}"),
                             TONES[tone])
+        self.render_accounts()
         self.q("#header-left", Static).update(left)
         self.q("#header-right", Static).update(Text(self.queue_text, DIM))
 
