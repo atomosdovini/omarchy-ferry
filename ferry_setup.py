@@ -9,7 +9,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from ferry_common import CONFIG_HOME, DEFAULTS, EXAMPLES, deep_merge
+from ferry_common import CONFIG_HOME, DEFAULTS, EXAMPLES, deep_merge, write_private
 
 # marker file -> (label, test command, lint command, test_result_regex, notes)
 STACKS = [
@@ -81,35 +81,35 @@ def tilde(path):
 def run_setup(ask, say, target, force=False):
     """Interactive wizard. `ask(question, default)` returns the answer; `say(text)` prints."""
     target = Path(target)
-    say("Ferry setup: a few questions, then ferry.json is written to " + tilde(target))
+    say("Ferry setup. Answer a few questions. Ferry then writes " + tilde(target) + ".")
     say("Press Enter to accept the value in [brackets].\n")
     if target.exists() and not force:
-        if ask(f"{tilde(target)} already exists. Overwrite?", "no").lower() not in ("y", "yes"):
-            say("Left as it was.")
+        if ask(f"{tilde(target)} exists. Overwrite it?", "no").lower() not in ("y", "yes"):
+            say("No change made.")
             return None
     missing = [t for t in ("claude", "gh", "git") if not shutil.which(t)]
     if missing:
-        say(f"! Not found on PATH: {', '.join(missing)} (install them; `ferry doctor` checks again).")
+        say(f"! Not found: {', '.join(missing)}. Install them. Then run `ferry doctor`.")
 
     here = git_out(["rev-parse", "--show-toplevel"])
-    repo = Path(ask("Path of the repository ferry works on", here or "~/code/my-project")).expanduser()
+    repo = Path(ask("Path of your repository", here or "~/code/my-project")).expanduser()
     if not (repo / ".git").exists():
-        say(f"! {repo} is not a git checkout yet. Continuing; `ferry doctor` will flag it.")
+        say(f"! {repo} is not a git repository. `ferry doctor` will report it.")
     name = ask("Project name", repo.name)
     head = git_out(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], cwd=repo).removeprefix("origin/")
-    base = ask("Branch pull requests target", head or "main")
-    worktrees = ask("Where to keep ticket worktrees", str(repo.parent / "worktrees"))
+    base = ask("Base branch of the pull requests", head or "main")
+    worktrees = ask("Directory for ticket worktrees", str(repo.parent / "worktrees"))
     dirs = claude_dirs()
-    cdir = ask("Claude Code config dir for the headless sessions" + (f" (found: {', '.join(tilde(d) for d in dirs)})" if dirs else ""),
+    cdir = ask("Claude Code config directory" + (f" (found: {', '.join(tilde(d) for d in dirs)})" if dirs else ""),
                tilde(dirs[0]) if dirs else "~/.claude")
-    example = ask("An example ticket key (sets which keys count as tickets)", "PROJ-123")
-    site = ask("Jira site URL, or Enter to skip the sprint picker", "")
+    example = ask("Example ticket key (sets the key pattern)", "PROJ-123")
+    site = ask("Jira site URL (Enter to skip)", "")
     cloud = ask("Atlassian cloud id (Enter to skip)", "") if site else ""
     stack = detect_stack(repo)
     if stack:
-        say(f"Detected a {stack['label']} project.")
-    test = ask("Test command (use {args} for file arguments), or Enter for none", stack["test"] if stack else "")
-    lint = ask("Lint command, or Enter for none", stack["lint"] if stack else "")
+        say(f"Detected: {stack['label']} project.")
+    test = ask("Test command (use {args} for files; Enter for none)", stack["test"] if stack else "")
+    lint = ask("Lint command (Enter for none)", stack["lint"] if stack else "")
     cname = ask("Name for commits", git_out(["config", "user.name"], cwd=repo) or "Your Name")
     cmail = ask("Email for commits", git_out(["config", "user.email"], cwd=repo) or "you@example.com")
 
@@ -118,6 +118,6 @@ def run_setup(ask, say, target, force=False):
                             test=test, lint=lint, result=stack["result"] if stack else "",
                             commit_name=cname, commit_email=cmail))
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(cfg, indent=2) + "\n")
-    say(f"\n✓ Wrote {tilde(target)}")
+    write_private(target, json.dumps(cfg, indent=2) + "\n")
+    say(f"\n✓ Wrote {tilde(target)}.")
     return cfg

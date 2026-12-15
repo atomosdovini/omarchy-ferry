@@ -32,7 +32,7 @@ BarWidget {
   function label(t) {
     var mark = { running: "▸", needs_input: "◆", ready: "✓", problem: "▲" }[t.group] || "·"
     var line = mark + " " + t.key + "  " + String(t.state).replace(/_/g, " ").toLowerCase()
-    if (t.summary) line += "  —  " + String(t.summary).slice(0, 60)
+    if (t.summary) line += "  —  " + String(t.summary).replace(/[<>&]/g, " ").slice(0, 60)
     return line
   }
 

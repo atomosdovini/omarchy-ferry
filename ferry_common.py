@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -173,13 +174,31 @@ def git(args, cwd, check=True):
     return run(["git", *args], cwd=cwd, check=check).stdout.strip()
 
 
+def matches(pattern, key):
+    """re.match that treats a broken pattern in ferry.json as 'no match' instead of crashing every command."""
+    try:
+        return bool(re.match(pattern, key or ""))
+    except re.error:
+        return False
+
+
 def is_ticket(key, cfg):
     patterns = [cfg["ticket_pattern"]] + [src["ticket_pattern"] for src in sources(cfg) if src["ticket_pattern"]]
-    return any(re.match(pat, key or "") for pat in patterns)
+    return any(matches(pat, key) for pat in patterns)
 
 
 def ticket_dir(cfg, ticket):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", ticket or "") or ".." in ticket:
+        raise ValueError(f"not a valid ticket key: {ticket!r}")
     return Path(cfg["state_dir"]) / "tickets" / ticket
+
+
+def ensure_private_dir(path):
+    """Create `path` readable by this user only. Ticket text and logs can hold private data."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    if path.stat().st_mode & 0o077:
+        path.chmod(0o700)
 
 
 def read_state(cfg, ticket):
@@ -236,7 +255,7 @@ def source_for(cfg, key):
     """The source a ticket belongs to: first whose ticket_pattern matches, else the first source, else `tracker`."""
     srcs = sources(cfg)
     for src in srcs:
-        if src["ticket_pattern"] and re.match(src["ticket_pattern"], key):
+        if src["ticket_pattern"] and matches(src["ticket_pattern"], key):
             return src
     if srcs:
         return srcs[0]
@@ -262,9 +281,17 @@ def resolve_cloud_id(site, timeout=8):
     site = normalize_site(site)
     if not site:
         return ""
+    class SameHost(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if host_of(newurl) != host_of(site) or not newurl.startswith("https://"):
+                raise urllib.error.URLError("redirect to another host refused")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
     try:
-        with urllib.request.urlopen(site + "/_edge/tenant_info", timeout=timeout) as r:
-            return str(json.loads(r.read(4096).decode()).get("cloudId") or "")
+        opener = urllib.request.build_opener(SameHost)
+        with opener.open(site + "/_edge/tenant_info", timeout=timeout) as r:
+            cloud = str(json.loads(r.read(4096).decode()).get("cloudId") or "")
+            return cloud if re.fullmatch(r"[0-9a-fA-F-]{8,64}", cloud) else ""
     except (OSError, ValueError):
         return ""
 
@@ -275,7 +302,7 @@ def update_config_file(mutate):
     data = json.loads(path.read_text()) if path.exists() else {}
     mutate(data)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    write_private(path, json.dumps(data, indent=2) + "\n")
     return path
 
 
@@ -344,3 +371,24 @@ def tilde(path):
         return "~/" + str(p.relative_to(Path.home()))
     except ValueError:
         return str(p)
+
+
+SECRET_NAME = re.compile(r"(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL|PRIVATE_?KEY)", re.I)
+SECRET_PREFIXES = ("GH_", "GITHUB_", "AWS_", "AZURE_", "GOOGLE_APPLICATION", "ANTHROPIC_", "CLAUDE_CODE_OAUTH")
+SECRET_NAMES = {"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "GPG_AGENT_INFO"}
+
+
+def scrub_env(env):
+    """A copy of `env` without credentials. Agent sessions get this: ticket text is untrusted input, so the
+    agent must not find push tokens, cloud keys or the SSH agent in its environment."""
+    return {k: v for k, v in env.items()
+            if not (SECRET_NAME.search(k) or k.startswith(SECRET_PREFIXES) or k in SECRET_NAMES)}
+
+
+def write_private(path, text):
+    """Write a file that only this user can read, without a window where it is world-readable."""
+    path = Path(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+    path.chmod(0o600)

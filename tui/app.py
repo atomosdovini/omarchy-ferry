@@ -387,7 +387,7 @@ class SettingsModal(ModalScreen):
         rows.append(Option(Text("ACCOUNTS", f"bold {MUTED}"), disabled=True))
         rows.append(Option(Text.assemble(("  claude   ", DIM), (who, FG), (plan + org, MUTED),
                                          (f"   {fc.tilde(claude.get('dir', ''))}" if claude.get("dir") else "", DIM),
-                                         ("   ⏎ switch", ACCENT)), id="claude"))
+                                         ("   Enter: change", ACCENT)), id="claude"))
         rows.append(Option(Text.assemble(("  github   ", DIM), (a.get("github") or "not signed in", FG),
                                          ("" if a.get("github") else "   run: gh auth login", DIM)), disabled=True))
         rows.append(Option(Text(""), disabled=True))
@@ -397,15 +397,15 @@ class SettingsModal(ModalScreen):
             rows.append(Option(Text.assemble(
                 ("  ● " if ok else "  ○ ", TONES["ok"] if ok else TONES["warn"]), (f"{src['name']:<28}", FG),
                 (src["type"], MUTED), (f"   {src['ticket_pattern']}" if src["ticket_pattern"] else "   all keys", DIM),
-                ("" if ok else "   no cloud id: remove and add again", TONES["warn"])), id=f"src:{i}"))
+                ("" if ok else "   no cloud id. Remove it and add it again.", TONES["warn"])), id=f"src:{i}"))
         if not fc.sources(self.cfg):
-            rows.append(Option(Text("  none yet", DIM), disabled=True))
+            rows.append(Option(Text("  no source", DIM), disabled=True))
         rows.append(Option(Text("  + Add a source (paste its URL)", f"bold {ACCENT}"), id="add"))
         rows.append(Option(Text(""), disabled=True))
         rows.append(Option(Text("PREVIEW", f"bold {MUTED}"), disabled=True))
         demo = self.cfg.get("_demo")
         rows.append(Option(Text.assemble(("  demo data  ", DIM), ("on" if demo else "off", TONES["warn"] if demo else FG),
-                                         ("   ⏎ " + ("leave the demo" if demo else "see it with example tickets"), ACCENT)),
+                                         ("   Enter: " + ("leave the demo" if demo else "show example tickets"), ACCENT)),
                            id="demo"))
         return rows
 
@@ -413,9 +413,9 @@ class SettingsModal(ModalScreen):
         with Vertical(classes="modal"):
             yield Static(Text("Settings", "bold"))
             yield OptionList(*self.rows(), id="settings-list")
-            yield Static(Text("⏎ select · d remove the highlighted source · Esc close", DIM))
+            yield Static(Text("Enter: select · d: remove source · Esc: close", DIM))
             if self.cfg.get("_demo"):
-                yield Static(Text("Demo data: changes are not saved.", TONES["warn"]))
+                yield Static(Text("Demo data is on. Ferry does not save changes.", TONES["warn"]))
 
     def on_mount(self):
         ol = self.query_one("#settings-list", OptionList)
@@ -606,7 +606,7 @@ class TvTui(App):
         srcs = fc.sources(self.cfg)
         t.append("   tickets from ", DIM)
         if not srcs:
-            t.append("no source yet (S)", TONES["warn"])
+            t.append("no source (press S)", TONES["warn"])
         for i, src in enumerate(srcs):
             n = sum(1 for v in self.views if fc.source_for(self.cfg, v.key)["name"] == src["name"])
             t.append(("" if i == 0 else "  ") + "● ", TONES["ok"] if src["cloud_id"] else TONES["warn"])
@@ -626,23 +626,23 @@ class TvTui(App):
         if action == "demo":
             return self.action_demo()
         if self.cfg.get("_demo"):
-            self.notify("Demo data: settings are not saved. Press E to leave the demo.", severity="warning")
+            self.notify("Demo data is on. Ferry does not save settings. Press E to leave.", severity="warning")
             return self.action_settings()
         if action == "add":
-            self.push_screen(InputModal("Add a ticket source", "Paste the address of your Jira site.",
+            self.push_screen(InputModal("Add a ticket source", "Enter the address of your Jira site.",
                                         "https://your-team.atlassian.net"), self.source_url)
         elif action == "claude":
             dirs = fc.claude_dirs()
             if len(dirs) < 2:
-                self.notify("Only one Claude account found (" + (fc.tilde(dirs[0]) if dirs else "none") +
-                            "). Log in with CLAUDE_CONFIG_DIR=<dir> claude to add another.", severity="warning", timeout=8)
+                self.notify("Ferry found only one Claude account (" + (fc.tilde(dirs[0]) if dirs else "none") +
+                            "). To add one, run: CLAUDE_CONFIG_DIR=<dir> claude", severity="warning", timeout=8)
                 return self.action_settings()
             choices = [(f"{fc.claude_account({'claude_config_dir': d})['email'] or 'not signed in'}   {fc.tilde(d)}", d)
                        for d in dirs]
             self.push_screen(ChoiceModal("Claude account for ferry's sessions", choices), self.claude_picked)
         elif action == "remove":
             gone = fc.remove_source(self.cfg, result[1])
-            self.notify(f"Removed {gone['name']}")
+            self.notify(f"Removed source {gone['name']}.")
             self.reload_config()
             self.action_settings()
         else:
@@ -652,7 +652,7 @@ class TvTui(App):
         if not url:
             return self.action_settings()
         self.push_screen(InputModal("Ticket key prefix (optional)",
-                                    "Routes tickets like WEB-123 to this source. Enter to accept any key.", "WEB"),
+                                    "Tickets with this prefix (for example WEB-123) use this source. Press Enter to accept all keys.", "WEB"),
                          lambda prefix: self.add_source(url, prefix))
 
     def add_source(self, url, prefix):
@@ -675,20 +675,20 @@ class TvTui(App):
     def claude_picked(self, directory):
         if directory:
             fc.update_config_file(lambda d: d.__setitem__("claude_config_dir", fc.tilde(directory)))
-            self.notify("Claude account switched for new sessions")
+            self.notify("Claude account changed. New sessions use it.")
             self.reload_config()
         self.action_settings()
 
     def action_demo(self):
-        """Preview the dashboard on made-up tickets (E again to leave). Nothing is read or written."""
+        """Preview the dashboard on made-up tickets (E again to leave). Your real tickets and config stay untouched."""
         import os
         if self.cfg.get("_demo"):
             os.environ.pop("FERRY_DEMO", None)
             fc.DEMO_MARKER.unlink(missing_ok=True)
-            self.notify("Demo data off")
+            self.notify("Demo data is off.")
         else:
             os.environ["FERRY_DEMO"] = "1"
-            self.notify("Demo data on: made-up tickets, nothing is changed. E to leave.", timeout=5)
+            self.notify("Demo data is on. The tickets are not real. Press E to leave.", timeout=5)
         self.selected, self._row_keys, self.views = None, [], []
         self.reload_config()
         self.refresh_data()
@@ -770,7 +770,7 @@ class TvTui(App):
             self._row_keys = keys
             ol.clear_options()
             if not self.views:
-                ol.add_option(Option(Text("\n  No tickets yet.\n  Start some with:  ferry <TICKET>\n  Press E to preview with demo data\n", DIM),
+                ol.add_option(Option(Text("\n  No tickets yet.\n  Start some with:  ferry <TICKET>\n  Press E to see demo data\n", DIM),
                                      disabled=True))
                 return
             ol.add_options([Option(row_prompt(v, v.key == self.selected, self.frame), id=v.key)

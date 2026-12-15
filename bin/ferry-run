@@ -33,7 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ferry_common import (  # noqa: E402
-    dep_files_changed, git, is_ticket, load_config, pid_alive, read_state, run,
+    dep_files_changed, ensure_private_dir, git, is_ticket, load_config, pid_alive, read_state, run,
 )
 
 EXIT_QUEUE_BUSY = 75
@@ -65,7 +65,8 @@ class Checkout:
             die(f"{self.top} is outside {RUNNER['workspace_dir']}, so the container cannot see it")
         branch = git(["rev-parse", "--abbrev-ref", "HEAD"], self.top)
         self.is_main = Path(self.top).resolve() == Path(cfg["repo"]).resolve()
-        self.ticket = branch if (not self.is_main and is_ticket(branch, cfg)) else None
+        self.ticket = branch if (not self.is_main and is_ticket(branch, cfg)
+                                 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", branch) and ".." not in branch) else None
         state = read_state(cfg, self.ticket) if self.ticket else None
         self.base = os.environ.get("FERRY_BASE") or (state or {}).get("base") or cfg["default_base"]
         self.bundle_dir = Path(cfg["state_dir"]) / "bundles" / self.ticket if self.ticket else None
@@ -130,7 +131,7 @@ def exec_argv(co, command, queued, run_id=None, private=False):
 # ---------------------------------------------------------------------------
 
 def queue_entries():
-    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(QUEUE_DIR)
     live = []
     for entry in sorted(QUEUE_DIR.glob("q-*.json")):
         try:
@@ -205,7 +206,7 @@ def on_signal(signum, _frame):
 def run_queued(co, command, label, private=False):
     who = co.ticket or ("main" if co.is_main else Path(co.top).name)
     me = QUEUE_DIR / f"q-{time.time_ns():020d}-{os.getpid()}.json"
-    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(QUEUE_DIR)
     me.write_text(json.dumps({"who": who, "cmd": label, "pid": os.getpid(), "since": time.time()}))
     timeout = int(os.environ.get("FERRY_QUEUE_TIMEOUT", "0") or 0)
     deadline = time.time() + timeout if timeout else None

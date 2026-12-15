@@ -5,6 +5,7 @@ No Textual imports. The dashboard awaits `fetch_sprint(cfg)`; tests inject a fak
 
 import asyncio
 import json
+import shlex
 import os
 import re
 import sys
@@ -50,8 +51,8 @@ def render_prompt(cfg):
 def settings_file(cfg):
     """Defence in depth behind --allowedTools: the same read-only guard the context step runs under."""
     scratch = scratch_dir(cfg)
-    hook = " ".join(["python3", str(ROOT / "hooks" / "guard.py"), "--role", "context",
-                     "--worktree", str(scratch), "--ticket-dir", str(scratch)])
+    hook = shlex.join(["python3", str(ROOT / "hooks" / "guard.py"), "--role", "context",
+                       "--worktree", str(scratch), "--ticket-dir", str(scratch)])
     settings = {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook, "timeout": 20}]}]}}
     path = scratch / "settings.json"
     path.write_text(json.dumps(settings, indent=2))
@@ -68,7 +69,8 @@ def build_command(cfg):
 
 
 def build_env(cfg):
-    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+    from ferry_common import scrub_env
+    env = scrub_env(os.environ)
     env["CLAUDE_CONFIG_DIR"] = cfg["claude_config_dir"]
     return env
 

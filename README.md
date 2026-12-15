@@ -1,37 +1,22 @@
 # Ferry
 
-Ferry carries tickets across: it takes tracker tickets from a ticket ID to a reviewed pull request, 2–3 at a time,
-using headless [Claude Code](https://claude.com/claude-code) sessions. Automation stops at **READY_FOR_HUMAN**:
-nothing here merges, approves, deploys, or pushes anything except the ticket's own branch.
+Ferry takes a ticket to a reviewed pull request. It uses headless [Claude Code](https://claude.com/claude-code) sessions.
 
-![Ferry: the bar widget, the themed dashboard, settings and four themes](preview.png)
+![Ferry: bar widget, dashboard, settings and four themes](preview.png)
 
-This is an [Omarchy](https://omarchy.org) plugin: a **bar widget** shows what is running, what waits for your answer
-and what is ready for review; clicking it opens a **dashboard that wears your current Omarchy theme**.
+- It is an [Omarchy](https://omarchy.org) plugin.
+- The **bar widget** shows live counts. Click it to open the dashboard.
+- The **dashboard** uses your Omarchy theme.
+- Ferry stops at READY_FOR_HUMAN. It never merges, approves or deploys.
+- Ferry pushes only the branch of the ticket.
 
 ```
-ferry  ▸ 2  ◆ 1  ✓ 2  ▲ 2        running · needs your answer · ready for review · stalled or failed
+ferry  ▸ 2  ◆ 1  ✓ 2  ▲ 2
+       │    │    │    └ stalled or failed
+       │    │    └ ready for review
+       │    └ waits for your answer
+       └ running
 ```
-
-- **Bar widget** with live counts and a tooltip listing every ticket. Horizontal and vertical bars.
-- **Dashboard** sorted by urgency, with a pipeline stepper, live log, plan, context and review tabs.
-- **Follows your theme:** colours come from the active Omarchy theme (light ones too) and switch live.
-- **Accounts and sources at a glance:** the Claude account and plan, the GitHub login and every ticket source.
-- **Settings (`S`)**: switch Claude account, add or remove Jira sources by pasting a URL.
-- **Guided setup** (`ferry setup`) that detects your stack, and a **demo mode** (`E` in the dashboard) with example
-  tickets, so you can see everything before connecting anything.
-- **Human in charge:** it stops at READY_FOR_HUMAN. It never merges, approves or deploys, and pushes only the ticket's own branch.
-
-<p align="center">
-  <img src="docs/shots/tokyo-night.png" width="49%" alt="Dashboard on Tokyo Night">
-  <img src="docs/shots/settings.png" width="49%" alt="Settings: accounts and ticket sources">
-</p>
-<p align="center">
-  <img src="docs/shots/catppuccin-latte.png" width="24%" alt="catppuccin-latte">
-  <img src="docs/shots/gruvbox.png" width="24%" alt="gruvbox">
-  <img src="docs/shots/rose-pine.png" width="24%" alt="rose-pine">
-  <img src="docs/shots/nord.png" width="24%" alt="nord">
-</p>
 
 ## Install
 
@@ -39,182 +24,198 @@ ferry  ▸ 2  ◆ 1  ✓ 2  ▲ 2        running · needs your answer · ready f
 omarchy plugin add https://github.com/atomosdovini/omarchy-ferry.git --enable
 ```
 
-Then click the widget (it says *ferry · set up*), or in a terminal:
+- Click the widget (it shows *ferry · set up*), or run `ferry setup`.
+- The setup asks a few questions. It detects what it can.
+- The setup writes `~/.config/ferry/ferry.json`. It asks before it overwrites the file.
+- The setup offers to link `ferry`, `ferry-run` and `ferry-tui` into `~/.local/bin`.
+- To move the widget: `omarchy bar move io.github.atomosdovini.ferry --after omarchy.clock`
+
+### Requirements
+
+- Omarchy 4
+- `python3`, `git`, [`gh`](https://cli.github.com) (logged in), `claude` ([Claude Code](https://claude.com/claude-code))
+- The first dashboard start installs [Textual](https://textual.textualize.io) with `pip` into `~/.local/share/ferry/tui-venv`. The versions in `tui/requirements.txt` are exact.
+- Jira access uses the claude.ai Atlassian connector. Ferry never writes to Jira.
+
+### Try it without setup
+
+- In the dashboard, press `E`. Press `E` again to leave.
+- Or run `ferry demo`.
+- `ferry demo on` shows demo tickets in the bar widget. `ferry demo off` stops it.
+- In demo mode, every command that changes something refuses to run.
+
+### Update and remove
 
 ```bash
-~/.config/omarchy/plugins/io.github.atomosdovini.ferry/ferry setup
+omarchy plugin update io.github.atomosdovini.ferry
+omarchy plugin remove io.github.atomosdovini.ferry
 ```
 
-The setup asks about your repository, base branch, Claude config dir, tracker, test/lint commands and commit
-identity (detecting what it can), writes `~/.config/ferry/ferry.json`, offers to put `ferry`, `ferry-run` and
-`ferry-tui` on your PATH, and finishes with `ferry doctor`. Move the widget with
-`omarchy bar move io.github.atomosdovini.ferry --after omarchy.clock`.
+Ferry writes only to these paths. The paths below are the defaults. `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `FERRY_CONFIG`, `state_dir` and `worktrees_dir` can change them.
 
-Requirements: Omarchy 4, `python3`, `git`, [`gh`](https://cli.github.com) (authenticated) and `claude`
-([Claude Code](https://claude.com/claude-code)). The dashboard installs [Textual](https://textual.textualize.io) into
-`~/.local/share/ferry/tui-venv` on first run. The sprint picker and ticket fetching use the claude.ai Atlassian
-connector (Jira); ferry never writes to your tracker.
-
-Try it without connecting anything: press `E` in the dashboard, or run `ferry demo` (`ferry demo on` also puts demo
-tickets in the bar widget; `ferry demo off` goes back).
-
-```bash
-omarchy plugin update io.github.atomosdovini.ferry     # update
-omarchy plugin remove io.github.atomosdovini.ferry     # remove the plugin
-```
-
-### What it writes, and how to remove everything
-
-Nothing outside these locations, and only when you ask for it (`ferry setup`, a ticket, settings):
-
-| Path | What |
+| Path | Content |
 |---|---|
-| `~/.config/ferry/ferry.json` | your configuration (never overwritten without asking) |
-| `~/.local/state/ferry/` (or your `state_dir`) | ticket state and logs |
-| `~/.local/share/ferry/tui-venv/` | the dashboard's Python environment (Textual) |
-| `~/.local/bin/ferry`, `ferry-run`, `ferry-tui` | symlinks, only if you accept them in the setup |
-| `~/ferry/worktrees/` (or your `worktrees_dir`) | git worktrees, one per ticket |
+| `~/.config/ferry/ferry.json` | Your configuration (mode 600) |
+| `~/.local/state/ferry/` or your `state_dir` | Ticket state and logs (mode 700) |
+| `~/.local/state/ferry-demo/` | Demo tickets. Ferry creates it only in demo mode. |
+| `~/.local/share/ferry/tui-venv/` | Python environment of the dashboard |
+| `~/.local/bin/ferry`, `ferry-run`, `ferry-tui` | Symbolic links. Only if you accept them. Ferry never replaces an existing file or link. |
+| Your `worktrees_dir` | One git worktree for each ticket. The setup default is `worktrees` next to your repository. |
 
-To clean up after removing the plugin: `rm -rf ~/.config/ferry ~/.local/state/ferry ~/.local/share/ferry`,
-delete the three symlinks, and `ferry cleanup TICKET` any ticket worktrees first.
+To remove all data, do these steps in order:
+
+1. Run `ferry cleanup TICKET` for each ticket. This removes its worktree and branch.
+2. Run `ferry demo off`.
+3. Remove the plugin: `omarchy plugin remove io.github.atomosdovini.ferry`.
+4. Delete the paths in the table: `rm -rf ~/.config/ferry ~/.local/state/ferry ~/.local/state/ferry-demo ~/.local/share/ferry`.
+5. Delete the three symbolic links and your `worktrees_dir`.
 
 ## Use
 
 ```bash
-ferry PROJ-1842 PROJ-1847                # start (base: your default_base)
-ferry PROJ-1725 --base PROJ-1723         # epic sub-ticket on the epic branch
+ferry PROJ-1842 PROJ-1847                # start tickets
+ferry PROJ-1725 --base PROJ-1723         # base on an epic branch
 ferry PROJ-1842 --local                  # stop after the commit: no push, no PR
-ferry                                    # no arguments: the dashboard (first run: the setup)
-ferry status [PROJ-1842] [--json]        # overview / detail (questions, usage, recent log)
-ferry logs PROJ-1842 -f
-ferry respond PROJ-1842 [-m "answer"]    # answer NEEDS_INPUT, continues automatically
-ferry respond PROJ-1842 --chat           # answer inside the ticket's Claude session instead
-ferry resume PROJ-1842 [--push|--skip-review|--at VALIDATING|--reuse-branch|--force-repo]
-ferry open PROJ-1842                     # interactive Claude in the worktree, same session
-ferry stop PROJ-1842
-ferry pr PROJ-1842
-ferry done PROJ-1842                     # after merge: mark the ticket finished
-ferry cleanup PROJ-1842                  # remove worktree, local branch, private bundle
-ferry queue                              # shared resource queue (runner.queue)
-ferry setup | init | doctor              # configure, write the example file, check prerequisites
+ferry                                    # dashboard (first run: setup)
+ferry status [TICKET] [--json]           # overview or detail
+ferry logs TICKET -f                     # follow the log
+ferry respond TICKET [-m "answer"]       # answer NEEDS_INPUT
+ferry respond TICKET --chat              # answer in the Claude session
+ferry resume TICKET [--push|--skip-review|--at STATE|--reuse-branch|--force-repo]
+ferry open TICKET                        # Claude in the worktree, same session
+ferry stop TICKET
+ferry pr TICKET
+ferry done TICKET                        # after the merge
+ferry cleanup TICKET                     # remove worktree, branch, bundle
+ferry queue                              # show the shared queue
+ferry setup | init | doctor | demo       # configure, example file, checks, demo
 ```
 
 ## Pipeline
 
 ```
-QUEUED → FETCHING_CONTEXT (Haiku + tracker connector) → SETTING_UP (git worktree)
-→ CLARIFYING (warm-up + clarifying questions) → PLANNING → IMPLEMENTING (one persistent Opus session)
-→ VALIDATING (orchestrator: lint + mapped tests) → FIXING ↺ → REVIEWING (fresh read-only Opus, max 2 fix cycles)
-→ COMMITTING → PUSHING → CREATING_PR (draft) → PR_REVIEW (fresh read-only Sonnet) → READY_FOR_HUMAN → DONE (you, after merging)
-exceptional: NEEDS_INPUT · BLOCKED · FAILED · CANCELLED · PAUSED_USAGE_LIMIT
+QUEUED → FETCHING_CONTEXT → SETTING_UP → CLARIFYING → PLANNING
+→ IMPLEMENTING → VALIDATING → FIXING ↺ → REVIEWING → COMMITTING
+→ PUSHING → CREATING_PR (draft) → PR_REVIEW → READY_FOR_HUMAN → DONE
+other states: NEEDS_INPUT · BLOCKED · FAILED · CANCELLED · PAUSED_USAGE_LIMIT
 ```
 
-CLARIFYING: after the warm-up, the agent lists questions that would give it better context, each with options and
-the assumption it will follow. It stops at NEEDS_INPUT only when a question would change the implementation
-(answer with `ferry respond TICKET`; `-m go` accepts its assumptions). Other questions and assumptions go into the PR
-under "Assumptions to confirm". Only blocker/major review findings with medium+ confidence trigger fixes; the rest go
-into the PR's Notes.
+- CLARIFYING: the agent lists questions. Each question has options and an assumption.
+- The agent stops (NEEDS_INPUT) only if the answer changes the code. Answer with `ferry respond`. `-m go` accepts the assumptions.
+- Other questions go into the PR under "Assumptions to confirm".
+- A second, read-only agent reviews the change. Only blocker and major findings with medium or high confidence cause fixes. The maximum is 2 cycles.
+- VALIDATING runs lint and the mapped tests. Ferry refuses weakened or skipped tests.
 
 ## Dashboard
 
-Run `ferry` with no arguments (or `ferry tui`, or `bin/ferry-tui`) for a Textual TUI over the same state files: tickets sorted by urgency, a pipeline
-stepper with the next action, and tabs for the live log, `plan.md`, `context.md` and the latest review. Actions call
-the `ferry` CLI, so the rules stay in one place. Keys that don't apply to the selected ticket are dimmed.
+- Tickets are in order of urgency. Each ticket has a stepper, a log, a plan, a context and a review.
+- Colors come from the active Omarchy theme, also light themes. The dashboard restarts when you change the theme.
+- The top strip shows the Claude account and plan, the GitHub login and each ticket source.
 
-`n` pick tickets from your active sprint and start them (`Space` select, `Enter` start, `L` local-only, `R` reload) · `a` answer inside the ticket's Claude session (continues when you leave it) · `A` type a short answer (Ctrl+G accepts the agent's assumptions) · `r` resume · `s` stop · `o` open Claude in the worktree ·
-`p` PR · `x` done (after merge) · `d` discard ticket · `D` discard all (both `cleanup --force`, typed confirmation) · `1-4` tabs ·
-`f` fullscreen tabs · `Ctrl+R`/`F5` refresh everything · `R` refresh one panel · `?` help · `Tab` switch pane on narrow terminals · `q` quit.
+| Key | Action |
+|---|---|
+| `n` | Pick tickets from your sprint (`Space` select, `Enter` start, `L` local only) |
+| `S` | Settings: Claude account, ticket sources, demo |
+| `E` | Demo data on or off |
+| `a` / `A` | Answer in Claude / type a short answer (`Ctrl+G` accepts the assumptions) |
+| `r` `s` `o` `p` `x` | Resume, stop, open Claude, open PR, mark done |
+| `d` / `D` | Discard one / all tickets (you must type a confirmation) |
+| `1`–`4`, `f` | Tabs, fullscreen |
+| `Ctrl+R`, `R` | Refresh all / one panel |
+| `?`, `q` | Help, quit |
 
-First run creates `tui/.venv` and installs `tui/requirements.txt`; the rest of Ferry stays dependency-free.
-Tests: `tui/.venv/bin/python -m unittest discover -s tests` (the TUI smoke tests are skipped under system Python).
+## Settings
 
-## Dashboard
-
-Run `ferry` with no arguments (or click the widget). Tickets are sorted by urgency, with a pipeline stepper, the next
-action, and tabs for the live log, `plan.md`, `context.md` and the latest review. Actions call the `ferry` CLI, so the
-rules stay in one place. Keys that don't apply to the selected ticket are dimmed.
-
-**Theme:** every colour comes from the active Omarchy theme (`~/.local/state/omarchy/current/theme/colors.toml`).
-Surfaces, borders and dimmed text are blended from the theme's background and foreground, so light and dark themes
-both work, and the dashboard restarts itself in the new colours when you switch themes. Without Omarchy it falls back
-to Tokyo Night.
-
-`n` pick tickets from your active sprint and start them (`Space` select, `Enter` start, `L` local-only, `R` reload) · `a` answer inside the ticket's Claude session (continues when you leave it) · `A` type a short answer (Ctrl+G accepts the agent's assumptions) · `r` resume · `s` stop · `o` open Claude in the worktree ·
-`p` PR · `x` done (after merge) · `d` discard ticket · `D` discard all (both `cleanup --force`, typed confirmation) · `1-4` tabs ·
-`f` fullscreen tabs · `Ctrl+R`/`F5` refresh everything · `R` refresh one panel · `?` help · `Tab` switch pane on narrow terminals · `q` quit.
-
-## Settings, accounts and sources
-
-The strip under the title shows who ferry works as and where tickets come from:
-
-```
-claude you@example.com · Max 5x   github you   tickets from ● acme.atlassian.net 6  ● studio.atlassian.net 2     ⚙ settings S
-```
-
-Press `S` (or click ⚙ settings) to switch the Claude account (any logged-in `~/.claude*` directory), see the GitHub
-login, and **add or remove ticket sources**: paste a Jira site URL and ferry reads its cloud id for you; an optional key
-prefix (`WEB`) routes tickets like `WEB-123` to that source. Several sources can be active at once; the sprint picker
-lists your tickets from all of them. Changes are saved to `ferry.json`.
-
-## Demo
-
-`ferry demo` opens the dashboard on made-up tickets from two sources (nothing is read or written). `ferry demo on`
-switches the bar widget and every read command to the demo data too, `ferry demo off` goes back; while it is on,
-commands that would change anything refuse to run.
+- Press `S` or click ⚙ settings.
+- **Claude account:** choose any logged-in `~/.claude*` directory.
+- **Ticket sources:** paste a Jira site URL. Ferry reads the cloud id from the site.
+- Enter an optional key prefix (for example `WEB`). Ferry sends `WEB-123` to that source.
+- You can use several sources. The sprint picker shows tickets from all sources.
+- Ferry saves changes to `ferry.json`.
 
 ## Bar widget
 
-Counts per group (running ▸, needs input ◆, ready ✓, stalled or failed ▲); hover lists the tickets; click opens the
-dashboard; middle or right click refreshes. Check interval: `omarchy bar set io.github.atomosdovini.ferry interval 10`
-(seconds, 3–300). The widget only runs `ferry status --json` (local files, no network) and `omarchy-launch-tui`.
+- It shows counts and lists the tickets in a tooltip.
+- Click: open the dashboard. Middle or right click: refresh.
+- It works on horizontal and vertical bars.
+- Change the interval: `omarchy bar set io.github.atomosdovini.ferry interval 10` (3–300 seconds).
+- It runs only `ferry status --json` (local files, no network) and `omarchy-launch-tui`.
 
 ## Configuration
 
-Everything project-specific lives in `ferry.json` (default `~/.config/ferry/ferry.json`; `$FERRY_CONFIG` overrides the path). `ferry setup` writes it for you; `ferry init` writes the generic example to edit by hand; `examples/docker-staging.json` shows a Docker runner, a queue, a private bundle and a staging copy.
+- File: `~/.config/ferry/ferry.json`. `$FERRY_CONFIG` overrides the path.
+- Create it with `ferry setup`, or with `ferry init` and edit it.
+- `examples/docker-staging.json` shows a Docker runner, a queue, a private bundle and a staging copy.
 
-| Section | What it controls |
+| Section | Controls |
 |---|---|
-| `project` | `name`, `notes` (free text about the stack, fed into every prompt), `reviewer_persona`, `conventions_file` (repo file with house rules), `ticket_example`, `repo_id` / `other_repos` / `repo_routing` (how tickets are routed to repositories) |
-| `repo`, `worktrees_dir`, `state_dir`, `default_base`, `ticket_pattern`, `copy_files` | where code and state live, the base branch, which keys count as tickets, and gitignored files each worktree needs |
-| `staging_copy` | optional second PR with the same commits for a long-lived branch that drifted from `default_base` (`base`, `branch_suffix`, `title_suffix`). Example: cut `PROJ-1` from `origin/master`, open its PR to `master`, then on every push cherry-pick the new commits onto `PROJ-1-staging` (cut from `origin/staging`) and open `PROJ-1: … (staging)` → `staging`. A cherry-pick conflict stops at BLOCKED with the conflict left in the staging-copy worktree: resolve it, `git cherry-pick --continue`, then `ferry resume TICKET --at PUSHING`. `--base staging` skips the copy. |
-| `tracker` | `type` (`jira`), `label`, `site`, `cloud_id` |
-| `claude_config_dir`, `models`, `effort`, `max_*`, `max_concurrent`, `review_enabled` | the Claude account used and the pipeline's limits |
-| `commit_name`, `commit_email`, `commit_trailer` | identity of the orchestrator's commits |
-| `runner` | where agent commands run: `type` `local` or `docker` (+ `container`, `workspace_dir`, `container_workspace`, `start_hint`), `queue` / `queue_timeout` / `queued_env` to serialize commands on a shared resource, optional `private_bundle` for per-ticket dependency isolation |
-| `commands` | named commands for `ferry-run <name> [args]`; templates may use `{args}` and `{base}`; `queued` puts them in the queue; `help` is shown to the agent |
-| `gate` | what runs before review: `lint` / `test` (names from `commands`), `test_map` (changed file → test file), `test_path_regex`, `test_result_regex`, weakened-test patterns, `testing_footer` |
-| `pr_notes` | `[{"if_changed": regex, "note": text}]` lines added to the PR's Notes |
-| `guard` | `deny_extra`: tools agents may not run directly; `container_ok`: tools they may run through `ferry-run run '…'` |
+| `project` | Name, notes for the agent, reviewer persona, conventions file, ticket example, repository routing |
+| `repo`, `worktrees_dir`, `state_dir`, `default_base`, `ticket_pattern`, `copy_files` | Paths, base branch, ticket keys, files that each worktree needs |
+| `sources` / `tracker` | Ticket sources (`name`, `site`, `cloud_id`, `ticket_pattern`, `sprint_jql`) |
+| `staging_copy` | A second PR with the same commits for a long-lived branch |
+| `claude_config_dir`, `models`, `effort`, `max_*`, `review_enabled` | Claude account and pipeline limits |
+| `commit_name`, `commit_email`, `commit_trailer` | Identity of the commits |
+| `runner` | `local` or `docker`, queue, private dependency bundle |
+| `commands` | Commands for `ferry-run <name>`. Use `{args}` and `{base}`. |
+| `gate` | Lint and test commands, test mapping, weakened-test patterns |
+| `pr_notes` | Lines that Ferry adds to the PR notes |
+| `guard` | `deny_extra`: tools that agents must not run. `container_ok`: tools they can run through `ferry-run run`. |
 
-`tracker.sprint_jql` is the query behind the dashboard's sprint picker (default: your open tickets in the active
-sprint). It runs as one read-only Haiku call through the Jira connector.
+`ferry doctor` checks the configuration.
 
-`ferry doctor` shows which config is in use and checks the gate commands exist.
+## Security
 
-## Pieces
+Read this before you use Ferry on a project.
+
+**Threat model**
+- The text of a ticket goes into the prompt of the agent. Treat it as untrusted input.
+- The agent runs with `bypassPermissions`. The guard is the main barrier.
+
+**What Ferry does**
+- A guard (`hooks/guard.py`) checks every tool call of the agent. It fails closed: any error blocks the call.
+- The guard blocks `git push`, `commit`, `config`, `-c`, `-C` and other write commands. It allows read-only `git` and `gh`.
+- It blocks `sudo`, `systemctl`, `docker`, `ssh` and project tools. Project tools run through `ferry-run`.
+- It blocks writes outside the worktree, `/tmp` and the ticket directory. It also blocks writes to orchestrator files.
+- It blocks inline code for interpreters (`python -c`, `node -e`), variables in command names and connector write actions.
+- The agent environment has no tokens, no cloud keys and no SSH agent (`scrub_env`).
+- Git hooks never run in the commit and push steps of Ferry.
+- `ferry.json` and the state directory are private to your user (mode 600 and 700).
+- Ticket keys are checked before Ferry uses them as directory names.
+- Pinned `pip` packages. One network lookup for the Jira cloud id (HTTPS, same host only, UUID check).
+- Ferry never uses an API key. Claude runs with `CLAUDE_CONFIG_DIR=<claude_config_dir>`.
+
+**Limits**
+- The guard is a best-effort denylist. It is **not a sandbox**.
+- An agent that can run any program can find a way around a denylist.
+- Run Ferry on projects you trust. Use a container, a VM or a separate OS user for stronger isolation.
+- The agent can run `curl` and other network tools. Ferry does not block the network.
+- The PR text contains the Jira summary and the Jira site URL. Do not use Ferry with a public repository and private tickets.
+- `pip` does not check hashes of the pinned packages.
+- The plugin uses `systemd-run --user` to start one worker for each ticket. It uses `setsid` if `systemd-run` is missing.
+
+Report a security problem through a private GitHub security advisory on this repository.
+
+## Files
 
 | File | Role |
 |---|---|
-| `ferry` | Orchestrator CLI and per-ticket worker (systemd user unit `ferry-TICKET`, falls back to setsid). |
-| `bin/ferry-run` | The only way agents run project commands. Runs in the current worktree, optionally inside a container, with an optional FIFO queue and private dependency bundle. |
-| `hooks/guard.py` | PreToolUse hook on every agent tool call: read-only git/gh, no direct infra or project tooling, file writes only inside the ticket worktree, connectors read-only. `python3 -m unittest discover -s tests`. |
-| `prompts/`, `schemas/` | Per-phase prompts and structured-output schemas, filled from `ferry.json`. |
-| `tui/`, `bin/ferry-tui` | The dashboard. |
-| `ferry_setup.py` | The `ferry setup` wizard (stack detection, config builder). |
-| `tui/theme.py` | Reads the Omarchy theme and derives the dashboard palette. |
-| `manifest.json`, `BarWidget.qml` | The Omarchy plugin: manifest and bar widget. |
-| `examples/` | `generic.json` and `docker-staging.json` profiles. |
-
-Runtime state lives in `state_dir`: `tickets/TICKET/` (state.json, events.log, context.md, plan.md, review-N.json,
-validation-N.log, guard.log, runs/ with raw Claude results), `queue/`, `bundles/`, `archive/`.
-
-Claude always runs with `CLAUDE_CONFIG_DIR=<claude_config_dir>`, never with an API key.
+| `ferry` | Orchestrator and worker for each ticket (systemd user unit, or `setsid`) |
+| `bin/ferry-run` | The only way agents run project commands |
+| `hooks/guard.py` | Guard for agent tool calls |
+| `prompts/`, `schemas/` | Prompts and output schemas for each phase |
+| `tui/`, `bin/ferry-tui` | Dashboard. `tui/theme.py` reads the Omarchy theme. |
+| `ferry_setup.py` | Setup wizard |
+| `ferry_demo.py` | Demo data |
+| `manifest.json`, `BarWidget.qml` | Omarchy plugin and bar widget |
+| `docs/` | Screenshot generator and the preview page |
 
 ## Tests
 
 ```bash
-~/.local/share/ferry/tui-venv/bin/python -m unittest discover -s tests   # TUI tests are skipped under system Python
+~/.local/share/ferry/tui-venv/bin/python -m unittest discover -s tests
 ```
+
+The dashboard tests do not run under the system Python.
 
 ## License
 

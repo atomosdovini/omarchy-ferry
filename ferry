@@ -28,6 +28,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -40,7 +41,7 @@ from string import Template
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ferry_common import (  # noqa: E402
-    PROTECTED_BRANCHES, ROOT, atlassian_tools, config_path, source_for, sources, dep_files_changed, git, is_ticket, load_config,
+    PROTECTED_BRANCHES, ROOT, atlassian_tools, config_path, ensure_private_dir, scrub_env, write_private, source_for, sources, dep_files_changed, git, is_ticket, load_config,
     merge_base, pid_alive, read_state, run, ticket_dir,
 )
 
@@ -100,6 +101,7 @@ class Ticket:
 
     def save(self):
         self.s["updated_at"] = now()
+        ensure_private_dir(STATE_DIR)
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = self.dir / "state.json.tmp"
         tmp.write_text(json.dumps(self.s, indent=2))
@@ -199,7 +201,7 @@ CURRENT_CHILD = {"proc": None}
 
 
 def guard_settings(t, role):
-    hook = " ".join([
+    hook = shlex.join([
         "python3", str(ROOT / "hooks" / "guard.py"), "--role", role,
         "--worktree", t.worktree, "--ticket-dir", str(t.dir),
         *(["--deny-extra", *cfg["guard"]["deny_extra"]] if cfg["guard"]["deny_extra"] else []),
@@ -215,7 +217,7 @@ def guard_settings(t, role):
         ]},
     }
     path = t.path(f"settings-{role}.json")
-    path.write_text(json.dumps(settings, indent=2))
+    write_private(path, json.dumps(settings, indent=2))
     return str(path)
 
 
@@ -224,7 +226,7 @@ def session_exists(session_id):
 
 
 def claude_env(t):
-    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+    env = scrub_env(os.environ)
     env.update({
         "CLAUDE_CONFIG_DIR": cfg["claude_config_dir"],
         "PATH": f"{ROOT / 'bin'}:{env.get('PATH', '')}",
@@ -620,7 +622,7 @@ def full_diff(t, against):
     wt = t.worktree
     parts = [git(["diff", against], wt)]
     for f in git(["ls-files", "--others", "--exclude-standard"], wt).splitlines():
-        proc = run(["git", "diff", "--no-index", "/dev/null", f], cwd=wt, check=False)
+        proc = run(["git", "diff", "--no-index", "--", "/dev/null", f], cwd=wt, check=False)
         parts.append(proc.stdout)
     return "\n".join(p for p in parts if p)
 
@@ -710,8 +712,9 @@ def step_committing(t):
         message += "\n\n" + cfg["commit_trailer"]
     message = public_text(t, message)
     env = {**os.environ, "LEFTHOOK": "0"}
-    subprocess.run(["git", "-c", f"user.name={cfg['commit_name']}", "-c", f"user.email={cfg['commit_email']}",
-                    "commit", "-q", "-F", "-"], cwd=wt, input=message, text=True, check=True, env=env)
+    # Hooks in the worktree are agent-editable files: never run them in the orchestrator.
+    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", f"user.name={cfg['commit_name']}",
+                    "-c", f"user.email={cfg['commit_email']}", "commit", "-q", "--no-verify", "-F", "-"], cwd=wt, input=message, text=True, check=True, env=env)
     sha = git(["rev-parse", "--short", "HEAD"], wt)
     t.event(f"Commit created: {sha} {message.splitlines()[0]}")
     finish_or_push(t)
@@ -729,7 +732,7 @@ def finish_or_push(t):
 def step_pushing(t):
     assert_on_ticket_branch(t)
     # Explicit refspec: only ever the ticket branch, never a force push.
-    proc = run(["git", "push", "origin", f"HEAD:refs/heads/{t.key}"], cwd=t.worktree, check=False)
+    proc = run(["git", "-c", "core.hooksPath=/dev/null", "push", "--no-verify", "origin", f"HEAD:refs/heads/{t.key}"], cwd=t.worktree, check=False)
     if proc.returncode:
         t.halt("BLOCKED", f"git push failed: {(proc.stderr or proc.stdout).strip()[-400:]}", "PUSHING")
     t.event(f"Branch pushed: origin/{t.key}")
@@ -798,7 +801,7 @@ def sync_staging_copy(t):
             what = f"conflicts in {', '.join(conflicts)}" if conflicts else (proc.stderr or proc.stdout).strip()[-300:]
             t.halt("BLOCKED", f"cherry-pick onto {branch} failed ({what}): {resolve}", "PUSHING")
         t.event(f"Cherry-picked {len(commits)} commit(s) onto {branch}")
-    proc = run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=swt, check=False)
+    proc = run(["git", "-c", "core.hooksPath=/dev/null", "push", "--no-verify", "origin", f"HEAD:refs/heads/{branch}"], cwd=swt, check=False)
     if proc.returncode:
         t.halt("BLOCKED", f"git push of {branch} failed: {(proc.stderr or proc.stdout).strip()[-400:]}", "PUSHING")
     t.s["staging_synced"] = head
@@ -1060,7 +1063,7 @@ def work(key):
 
 def spawn(t):
     """Start the ticket's worker detached from this terminal (systemd user unit, else setsid)."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(STATE_DIR)
     log = t.path("worker.log")
     argv = [sys.executable, str(ROOT / "ferry"), "_work", t.key]
     if shutil.which("systemd-run"):
@@ -1070,7 +1073,7 @@ def spawn(t):
         for k in ("PATH", "HOME", "USER", "LANG", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
                   "GH_TOKEN", "GITHUB_TOKEN"):
             if os.environ.get(k):
-                env_args.append(f"--setenv={k}={os.environ[k]}")
+                env_args.append(f"--setenv={k}")  # no value: systemd copies it, so it stays out of the unit properties
         proc = run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
                     f"--working-directory={STATE_DIR}", f"--property=StandardOutput=append:{log}",
                     f"--property=StandardError=append:{log}", *env_args, *argv], check=False)
@@ -1278,7 +1281,7 @@ def chat_answer(t, questions):
     kickoff = ("The human running ferry is here to answer your open questions in person. Restate them briefly, "
                "one at a time, and wait for the answers. Do not start implementing: the ferry pipeline resumes "
                "on its own afterwards.\n\nOpen questions:\n" + questions)
-    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+    env = scrub_env(os.environ)
     env["CLAUDE_CONFIG_DIR"] = cfg["claude_config_dir"]
     env["PATH"] = f"{ROOT / 'bin'}:{env.get('PATH', '')}"
     subprocess.call(["claude", "--resume", sid, kickoff], cwd=t.worktree, env=env)
@@ -1339,7 +1342,7 @@ def cmd_open(args):
         argv = ["claude"]
     else:
         argv = ["claude", "--resume", t.s["impl_session"]]
-    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+    env = scrub_env(os.environ)
     env["CLAUDE_CONFIG_DIR"] = cfg["claude_config_dir"]
     env["PATH"] = f"{ROOT / 'bin'}:{env.get('PATH', '')}"
     os.chdir(t.worktree)
@@ -1451,12 +1454,13 @@ def cmd_setup(args):
         for name, src in (("ferry", ROOT / "ferry"), ("ferry-run", ROOT / "bin" / "ferry-run"),
                           ("ferry-tui", ROOT / "bin" / "ferry-tui")):
             link = bindir / name
-            if link.is_symlink() or not link.exists():
-                link.unlink(missing_ok=True)
+            if link.is_symlink() and link.resolve() == src.resolve():
+                print(f"✓ {link} already points here")
+            elif link.exists() or link.is_symlink():
+                print(f"! {link} exists and points elsewhere; left alone")
+            else:
                 link.symlink_to(src)
                 print(f"✓ {link} -> {src}")
-            else:
-                print(f"! {link} exists and is not a symlink; left alone")
     print("\nNext: checking your setup.\n")
     os.environ["FERRY_CONFIG"] = str(config_path())
     os.execv(sys.executable, [sys.executable, str(ROOT / "ferry"), "doctor"])
