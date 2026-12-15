@@ -5,18 +5,19 @@ Ferry takes a ticket to a reviewed pull request. It uses headless [Claude Code](
 ![Ferry: bar widget, dashboard, settings and four themes](preview.png)
 
 - It is an [Omarchy](https://omarchy.org) plugin.
-- The **bar widget** shows live counts. Click it to open the dashboard.
+- The **bar widget** shows how many tickets are open. Click it to open the dashboard.
 - The **dashboard** uses your Omarchy theme.
 - Ferry stops at READY_FOR_HUMAN. It never merges, approves or deploys.
 - Ferry pushes only the branch of the ticket.
 
 ```
-ferry  ▸ 2  ◆ 1  ✓ 2  ▲ 2
-       │    │    │    └ stalled or failed
-       │    │    └ ready for review
-       │    └ waits for your answer
-       └ running
+● 3      one dot, one number = open tickets
 ```
+
+- Red dot: a ticket needs your answer, or one stalled or failed.
+- Accent dot: a ticket is ready for review.
+- Pulsing plain dot: tickets are running.
+- Hover shows each ticket.
 
 ## Install
 
@@ -136,7 +137,7 @@ other states: NEEDS_INPUT · BLOCKED · FAILED · CANCELLED · PAUSED_USAGE_LIMI
 
 ## Bar widget
 
-- It shows counts and lists the tickets in a tooltip.
+- It shows one dot and the number of open tickets. The tooltip lists each ticket.
 - Click: open the dashboard. Middle or right click: refresh.
 - It works on horizontal and vertical bars.
 - Change the interval: `omarchy bar set io.github.atomosdovini.ferry interval 10` (3–300 seconds).
