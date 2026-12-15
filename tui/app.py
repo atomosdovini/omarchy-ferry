@@ -331,6 +331,7 @@ class HelpModal(ModalScreen):
                 ("d", "discard ticket (cleanup --force)"), ("D", "discard ALL idle tickets"),
                 ("1 2 3 4", "tabs: Log · Plan · Context · Review"), ("f", "fullscreen the tabs (Esc back)"),
                 ("Ctrl+R  F5", "refresh every panel now"), ("R", "refresh one panel (menu)"),
+                ("S", "settings: accounts and ticket sources"), ("E", "show or hide example tickets"),
                 ("Tab", "switch pane on narrow terminals"), ("?", "this help"), ("q", "quit")]
         table = Table.grid(padding=(0, 2))
         for key, what in rows:
@@ -506,15 +507,15 @@ class TvTui(App):
         Binding("a", "answer", "Answer"),
         Binding("A", "answer_text", "Type answer", show=False),
         Binding("r", "resume", "Resume"),
-        Binding("s", "stop", "Stop"),
+        Binding("s", "stop", "Stop", show=False),
         Binding("o", "open", "Open"),
         Binding("p", "pr", "PR"),
-        Binding("x", "done", "Done"),
-        Binding("d", "discard", "Discard"),
+        Binding("x", "done", "Done", show=False),
+        Binding("d", "discard", "Discard", show=False),
         Binding("D", "discard_all", "Discard all", show=False),
         Binding("ctrl+r,f5", "refresh('all')", "Refresh"),
-        Binding("R", "refresh_menu", "Refresh…"),
-        Binding("f", "full_tabs", "Fullscreen"),
+        Binding("R", "refresh_menu", "Refresh…", show=False),
+        Binding("f", "full_tabs", "Fullscreen", show=False),
         Binding("1", "tab('log')", "Log", show=False),
         Binding("2", "tab('plan')", "Plan", show=False),
         Binding("3", "tab('context')", "Context", show=False),
@@ -713,7 +714,16 @@ class TvTui(App):
     # ---- data refresh -------------------------------------------------
 
     @tolerant
+    def sync_demo(self):
+        """`ferry demo on|off` in another terminal: follow it, so demo tickets never stay on screen."""
+        if fc.demo_active() == bool(self.cfg.get("_demo")):
+            return
+        self.selected, self._row_keys, self.views = None, [], []
+        self.reload_config()
+        self.notify("Demo data is on." if self.cfg.get("_demo") else "Demo data is off.")
+
     def refresh_data(self):
+        self.sync_demo()
         views = sorted(load_tickets(self.cfg), key=lambda v: (URGENCY[v.tone], v.key))
         if not views and self.views and self._has_state_files():
             views = self.views  # a read failed mid-write: keep the last good view
@@ -775,7 +785,7 @@ class TvTui(App):
             self._row_keys = keys
             ol.clear_options()
             if not self.views:
-                ol.add_option(Option(Text("\n  No tickets yet.\n  Start some with:  ferry <TICKET>\n  Press E to see demo data\n", DIM),
+                ol.add_option(Option(Text.assemble(("\n  No tickets yet.\n\n", FG), ("  n", ACCENT), ("  pick tickets from your sprint\n", DIM), ("  S", ACCENT), ("  add a ticket source\n", DIM), ("  E", ACCENT), ("  look at example tickets\n", DIM), ("\n  Or in a terminal:  ferry <TICKET>\n", DIM)),
                                      disabled=True))
                 return
             ol.add_options([Option(row_prompt(v, v.key == self.selected, self.frame), id=v.key)

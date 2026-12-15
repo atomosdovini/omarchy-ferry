@@ -137,6 +137,28 @@ class DemoToggleTest(unittest.IsolatedAsyncioTestCase):
                 del os.environ["FERRY_CONFIG"]
                 os.environ["FERRY_DEMO"] = "0"
 
+    async def test_dashboard_follows_ferry_demo_off_from_another_terminal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["FERRY_CONFIG"] = str(Path(tmp) / "ferry.json")
+            marker = fc.DEMO_MARKER = Path(tmp) / "demo-on"
+            Path(tmp, "ferry.json").write_text(json.dumps({"state_dir": str(Path(tmp) / "state")}))
+            marker.write_text("")
+            os.environ.pop("FERRY_DEMO", None)  # the marker decides
+            try:
+                from tui.app import TvTui
+                app = TvTui()
+                async with app.run_test(size=(140, 40)) as pilot:
+                    await pilot.pause(0.3)
+                    self.assertGreaterEqual(len(app.views), 8)
+                    marker.unlink()  # `ferry demo off` elsewhere
+                    app.refresh_data()
+                    await pilot.pause(0.2)
+                    self.assertEqual(app.views, [])
+                    self.assertFalse(app.cfg.get("_demo"))
+            finally:
+                del os.environ["FERRY_CONFIG"]
+                os.environ["FERRY_DEMO"] = "0"
+
 
 if __name__ == "__main__":
     unittest.main()
