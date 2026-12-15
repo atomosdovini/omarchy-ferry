@@ -1,0 +1,50 @@
+<!doctype html><meta charset="utf-8">
+<style>
+*{box-sizing:border-box;margin:0}
+body{width:1600px;height:1000px;overflow:hidden;font-family:"Inter","SF Pro Display","DejaVu Sans",sans-serif;color:#e8e6f2;
+ background:radial-gradient(1200px 700px at 85% 10%,#3b2a6b 0%,transparent 60%),radial-gradient(900px 600px at 0% 100%,#1e3a5f 0%,transparent 60%),#0d0b1a;position:relative}
+.mono{font-family:"JetBrainsMono Nerd Font","JetBrains Mono",monospace}
+.left{position:absolute;left:72px;top:64px;width:480px}
+h1{font-size:88px;letter-spacing:-3px;font-weight:800;line-height:1}
+h1 span{color:#b9a4ff}
+.tag{font-size:27px;line-height:1.35;margin-top:18px;color:#cfcbe6}
+ul{list-style:none;padding:0;margin-top:34px}
+li{font-size:20px;line-height:1.35;margin:15px 0;padding-left:34px;position:relative;color:#d9d6ee}
+li b{color:#fff}
+li:before{content:"";position:absolute;left:0;top:7px;width:14px;height:14px;border-radius:4px;background:linear-gradient(135deg,#b9a4ff,#6ea8ff)}
+.install{position:absolute;left:72px;bottom:56px;font-size:17px;padding:14px 18px;border-radius:12px;background:#171329;border:1px solid #3a3260;color:#cfc8ff;width:640px}
+.install i{color:#7f7aa8;font-style:normal}
+.shot{position:absolute;border-radius:14px;box-shadow:0 30px 70px rgba(0,0,0,.55),0 0 0 1px rgba(255,255,255,.08)}
+.dash{left:610px;top:112px;width:880px}
+.settings{left:1010px;top:470px;width:560px}
+.bar{left:610px;top:36px;width:880px;height:56px;border-radius:12px;background:#120f22 url(shots/bar.png) right center/auto 100% no-repeat}
+.cap{position:absolute;font-size:15px;letter-spacing:.14em;text-transform:uppercase;color:#9a94c9}
+.themes{position:absolute;left:72px;right:72px;bottom:120px;display:none}
+.thumbs{position:absolute;left:610px;top:694px;display:flex;gap:18px}
+.thumbs div{width:200px}
+.thumbs img{width:200px;border-radius:9px;box-shadow:0 10px 26px rgba(0,0,0,.5),0 0 0 1px rgba(255,255,255,.08);display:block}
+.thumbs span{display:block;margin-top:8px;font-size:14px;color:#a9a3d6;text-align:center}
+.badge{position:absolute;left:610px;top:652px;font-size:15px;letter-spacing:.14em;text-transform:uppercase;color:#9a94c9}
+</style>
+<div class="left">
+ <h1>Fer<span>ry</span></h1>
+ <p class="tag">From ticket to reviewed pull request, with Claude Code. Right from your bar.</p>
+ <ul>
+  <li><b>Bar widget</b> with live counts: running, waiting for you, ready, stalled</li>
+  <li><b>Themed dashboard</b> that wears your current Omarchy theme</li>
+  <li><b>Several ticket sources</b>, Claude and GitHub accounts at a glance</li>
+  <li><b>Guided setup</b> and a demo mode with example tickets</li>
+  <li><b>You stay in charge:</b> it stops at ready-for-review. Never merges.</li>
+ </ul>
+</div>
+<div class="shot bar"></div>
+<img class="shot dash" src="shots/tokyo-night.png">
+<img class="shot settings" src="shots/settings.png">
+<div class="badge">Follows every Omarchy theme</div>
+<div class="thumbs">
+ <div><img src="shots/catppuccin-latte.png"><span>catppuccin-latte</span></div>
+ <div><img src="shots/gruvbox.png"><span>gruvbox</span></div>
+ <div><img src="shots/rose-pine.png"><span>rose-pine</span></div>
+ <div><img src="shots/nord.png"><span>nord</span></div>
+</div>
+<div class="install mono"><i>$</i> omarchy plugin add https://github.com/atomosdovini/omarchy-ferry.git --enable</div>

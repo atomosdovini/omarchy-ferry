@@ -1,3 +1,5 @@
+import os as _os
+_os.environ.setdefault("FERRY_DEMO", "0")  # tests never read the user's demo marker
 import json
 import sys
 import tempfile
@@ -58,6 +60,12 @@ class ThemeTest(unittest.TestCase):
     def test_light_themes_blend_towards_black(self):
         pal = theme.build({"background": "#ffffff", "foreground": "#000000"})
         self.assertLess(theme.luminance(pal.raised), theme.luminance(pal.bg))
+
+    def test_tones_stay_readable_on_a_light_background(self):
+        pal = theme.build({"background": "#ffffff", "foreground": "#222222", "color3": "#f9e2af", "color2": "#a6e3a1"})
+        for tone in (pal.ok, pal.wait, pal.accent, pal.dim):
+            self.assertGreaterEqual(theme.contrast(tone, pal.bg), 2.5)
+        self.assertGreaterEqual(theme.contrast(pal.muted, pal.bg), 4.4)
 
     def test_falls_back_without_omarchy(self):
         old = theme.THEME_FILE

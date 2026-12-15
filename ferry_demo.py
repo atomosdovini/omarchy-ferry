@@ -9,6 +9,7 @@ command that would change something refuses to run.
 import json
 import os
 import shutil
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -80,8 +81,12 @@ EVENTS = ["Fetching Jira context", "Jira context loaded", "Worktree ready", "Cla
 
 
 def seed(root=DEMO_STATE):
-    """(Re)create the demo state with timestamps relative to now."""
+    """(Re)create the demo state with timestamps relative to now.
+
+    Built next to the target and swapped in, so the widget and the dashboard can both ask for it at once.
+    """
     root = Path(root)
+    final, root = root, root.with_name(f"{root.name}.tmp{os.getpid()}")
     shutil.rmtree(root, ignore_errors=True)
     now = datetime.now()
     for key, state, summary, minutes, extra in TICKETS:
@@ -101,7 +106,16 @@ def seed(root=DEMO_STATE):
             (d / "plan.md").write_text(PLAN)
         if s["review_runs"]:
             (d / "review-1.json").write_text(json.dumps(REVIEW))
-    return root
+    old = final.with_name(f"{final.name}.old{os.getpid()}")
+    try:
+        if final.exists():
+            os.rename(final, old)
+        os.rename(root, final)
+    except OSError:
+        pass  # another process swapped its copy in first; that one is just as good
+    shutil.rmtree(old, ignore_errors=True)
+    shutil.rmtree(root, ignore_errors=True)
+    return final
 
 
 def demo_config():
@@ -109,7 +123,8 @@ def demo_config():
     import copy
     import ferry_common as fc
     cfg = copy.deepcopy(fc.DEFAULTS)
-    cfg.update(state_dir=str(seed()), sources=copy.deepcopy(SOURCES), _demo=True, _configured=True,
+    fresh = (DEMO_STATE / "tickets").exists() and time.time() - (DEMO_STATE / "tickets").stat().st_mtime < 1800
+    cfg.update(state_dir=str(DEMO_STATE if fresh else seed()), sources=copy.deepcopy(SOURCES), _demo=True, _configured=True,
                _source="demo data (ferry demo off to leave)", _demo_accounts=ACCOUNTS,
                repo="~/code/acme", worktrees_dir="~/code/worktrees")
     cfg["project"].update(name="Acme", ticket_example="ACME-123")

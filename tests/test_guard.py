@@ -1,3 +1,5 @@
+import os as _os
+_os.environ.setdefault("FERRY_DEMO", "0")  # tests never read the user's demo marker
 """Guard policy tests: python3 -m unittest discover -s tests"""
 
 import json

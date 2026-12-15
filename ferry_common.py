@@ -133,7 +133,11 @@ DEMO_MARKER = STATE_HOME / "demo-on"
 
 
 def demo_active():
-    return bool(os.environ.get("FERRY_DEMO")) or DEMO_MARKER.exists()
+    """FERRY_DEMO=1 / FERRY_DEMO=0 decide when set; otherwise the `ferry demo on` marker does."""
+    env = os.environ.get("FERRY_DEMO")
+    if env is not None:
+        return env not in ("", "0")
+    return DEMO_MARKER.exists()
 
 
 def load_config():

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "omarchy" / "current"
-THEME_FILE = STATE / "theme" / "colors.toml"
+THEME_FILE = Path(os.environ.get("FERRY_THEME_FILE") or STATE / "theme" / "colors.toml")  # env: for screenshots/tests
 THEME_NAME = STATE / "theme.name"
 
 FALLBACK = {
@@ -48,6 +48,24 @@ def luminance(h):
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
+def contrast(a, b):
+    """WCAG contrast ratio between two colours (1..21)."""
+    la, lb = luminance(a), luminance(b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def readable(color, bg, ratio):
+    """Keep the hue but push `color` away from the background until it reaches `ratio` contrast on it (themes
+    often ship pastel accents that vanish on a light background)."""
+    away = "#000000" if luminance(bg) > 0.5 else "#ffffff"
+    for step in range(11):
+        candidate = mix(color, away, step / 10)
+        if contrast(candidate, bg) >= ratio:
+            return candidate
+    return away
+
+
 @dataclass(frozen=True)
 class Palette:
     name: str
@@ -77,9 +95,11 @@ def build(colors, name="tokyo-night"):
         name=name, bg=bg,
         deep=mix(bg, "#ffffff" if light else "#000000", 0.06 if light else 0.25),
         surface=mix(bg, toward, 0.05), raised=mix(bg, toward, 0.11), border=mix(bg, fg, 0.22),
-        dim=mix(bg, fg, 0.45), muted=mix(bg, fg, 0.62), fg=fg, accent=c.get("accent") or c["color5"],
-        ok=c["color2"], wait=c["color3"], bad=c["color1"], warn=c["color11"], run=c["color4"],
-        on_tone=bg)
+        dim=readable(mix(bg, fg, 0.45), bg, 3.0), muted=readable(mix(bg, fg, 0.62), bg, 4.5), fg=fg,
+        accent=readable(c.get("accent") or c["color5"], bg, 2.6),
+        ok=readable(c["color2"], bg, 2.6), wait=readable(c["color3"], bg, 2.6),
+        bad=readable(c["color1"], bg, 2.6), warn=readable(c["color11"], bg, 2.6),
+        run=readable(c["color4"], bg, 2.6), on_tone=bg)
 
 
 def theme_stamp():

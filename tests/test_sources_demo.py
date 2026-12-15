@@ -1,3 +1,5 @@
+import os as _os
+_os.environ.setdefault("FERRY_DEMO", "0")  # tests never read the user's demo marker
 import json
 import os
 import sys
@@ -7,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+os.environ.setdefault("FERRY_DEMO", "0")
 import ferry_common as fc  # noqa: E402
 import ferry_demo  # noqa: E402
 
@@ -81,7 +84,7 @@ class DemoTest(unittest.TestCase):
         try:
             cfg = fc.load_config()
         finally:
-            del os.environ["FERRY_DEMO"]
+            os.environ["FERRY_DEMO"] = "0"
         self.assertTrue(cfg["_demo"])
         self.assertEqual(len(fc.sources(cfg)), 2)
 
@@ -106,7 +109,33 @@ class SettingsUiTest(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.1)
                 self.assertNotIsInstance(app.screen, SettingsModal)
         finally:
-            del os.environ["FERRY_DEMO"]
+            os.environ["FERRY_DEMO"] = "0"
+
+
+@unittest.skipUnless(textual, "textual not installed")
+class DemoToggleTest(unittest.IsolatedAsyncioTestCase):
+    async def test_e_toggles_demo_data_on_an_empty_dashboard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["FERRY_CONFIG"] = str(Path(tmp) / "ferry.json")
+            fc.DEMO_MARKER = Path(tmp) / "demo-on"  # never touch the real marker
+            Path(tmp, "ferry.json").write_text(json.dumps({"state_dir": str(Path(tmp) / "state")}))
+            try:
+                from tui.app import TvTui
+                app = TvTui()
+                async with app.run_test(size=(140, 40)) as pilot:
+                    await pilot.pause(0.3)
+                    self.assertEqual(app.views, [])
+                    await pilot.press("E")
+                    await pilot.pause(0.5)
+                    self.assertGreaterEqual(len(app.views), 8)
+                    self.assertTrue(app.cfg["_demo"])
+                    await pilot.press("E")
+                    await pilot.pause(0.4)
+                    self.assertEqual(app.views, [])
+                    self.assertFalse(app.cfg.get("_demo"))
+            finally:
+                del os.environ["FERRY_CONFIG"]
+                os.environ["FERRY_DEMO"] = "0"
 
 
 if __name__ == "__main__":

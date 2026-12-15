@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Ferry: the state of your ticket pipeline in the Omarchy bar.
@@ -117,7 +118,7 @@ BarWidget {
 
     Text {
       text: root.configured ? "ferry" : "ferry · set up"
-      color: root.bar ? root.bar.barForeground : Color.foreground
+      color: root.bar ? root.bar.barForeground : Commons.Color.foreground
       opacity: root.configured && root.total > 0 ? 0.6 : 0.45
       font.family: root.bar ? root.bar.fontFamily : Style.font.family
       font.pixelSize: Style.font.caption
@@ -135,8 +136,8 @@ BarWidget {
         visible: modelData.n > 0
         text: modelData.mark + " " + modelData.n
         color: modelData.tone === "ok" ? root.okColor
-          : (modelData.tone === "ask" || modelData.tone === "bad") ? Color.urgent
-          : (root.bar ? root.bar.barForeground : Color.foreground)
+          : (modelData.tone === "ask" || modelData.tone === "bad") ? Commons.Color.urgent
+          : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.body
         font.bold: modelData.tone !== "run"

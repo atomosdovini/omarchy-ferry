@@ -11,7 +11,7 @@
   "barWidget": {
     "displayName": "Ferry",
     "description": "Ticket pipeline status: running, needs input, ready for review",
-    "category": "Info",
+    "category": "Developer Tools",
     "allowMultiple": false,
     "defaultSection": "right"
   }

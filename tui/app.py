@@ -401,6 +401,12 @@ class SettingsModal(ModalScreen):
         if not fc.sources(self.cfg):
             rows.append(Option(Text("  none yet", DIM), disabled=True))
         rows.append(Option(Text("  + Add a source (paste its URL)", f"bold {ACCENT}"), id="add"))
+        rows.append(Option(Text(""), disabled=True))
+        rows.append(Option(Text("PREVIEW", f"bold {MUTED}"), disabled=True))
+        demo = self.cfg.get("_demo")
+        rows.append(Option(Text.assemble(("  demo data  ", DIM), ("on" if demo else "off", TONES["warn"] if demo else FG),
+                                         ("   ⏎ " + ("leave the demo" if demo else "see it with example tickets"), ACCENT)),
+                           id="demo"))
         return rows
 
     def compose(self) -> ComposeResult:
@@ -461,7 +467,7 @@ class TvTui(App):
     #tickets > .option-list--option-highlighted {{ background: {RAISED}; text-style: none; }}
     #tickets:focus > .option-list--option-highlighted {{ background: {RAISED}; text-style: none; }}
     #tickets > .option-list--option-hover {{ background: {RAISED}; }}
-    #log {{ background: {BG}; }}
+    #log, #logview, RichLog {{ background: {BG}; }}
     Markdown {{ background: {BG}; padding: 0 1; }}
     Footer {{ background: {DEEP}; }}
     ModalScreen {{ align: center middle; background: {BG} 70%; }}
@@ -491,6 +497,7 @@ class TvTui(App):
         Binding("k,up", "move(-1)", "Up", show=False),
         Binding("n", "sprint", "Sprint"),
         Binding("S", "settings", "Settings"),
+        Binding("E", "demo", "Demo data"),
         Binding("a", "answer", "Answer"),
         Binding("A", "answer_text", "Type answer", show=False),
         Binding("r", "resume", "Resume"),
@@ -616,8 +623,10 @@ class TvTui(App):
         if not result:
             return
         action = result[0]
+        if action == "demo":
+            return self.action_demo()
         if self.cfg.get("_demo"):
-            self.notify("Demo data: settings are not saved. Leave with `ferry demo off`.", severity="warning")
+            self.notify("Demo data: settings are not saved. Press E to leave the demo.", severity="warning")
             return self.action_settings()
         if action == "add":
             self.push_screen(InputModal("Add a ticket source", "Paste the address of your Jira site.",
@@ -669,6 +678,20 @@ class TvTui(App):
             self.notify("Claude account switched for new sessions")
             self.reload_config()
         self.action_settings()
+
+    def action_demo(self):
+        """Preview the dashboard on made-up tickets (E again to leave). Nothing is read or written."""
+        import os
+        if self.cfg.get("_demo"):
+            os.environ.pop("FERRY_DEMO", None)
+            fc.DEMO_MARKER.unlink(missing_ok=True)
+            self.notify("Demo data off")
+        else:
+            os.environ["FERRY_DEMO"] = "1"
+            self.notify("Demo data on: made-up tickets, nothing is changed. E to leave.", timeout=5)
+        self.selected, self._row_keys, self.views = None, [], []
+        self.reload_config()
+        self.refresh_data()
 
     def reload_config(self):
         self.cfg = load_config_for_tui()
@@ -733,7 +756,12 @@ class TvTui(App):
                             TONES[tone])
         self.render_accounts()
         self.q("#header-left", Static).update(left)
-        self.q("#header-right", Static).update(Text(self.queue_text, DIM))
+        right = Text()
+        if self.cfg.get("_demo"):
+            right.append(" DEMO DATA ", f"bold {BG} on {TONES['warn']}")
+            right.append("  E to leave   ", DIM)
+        right.append(self.queue_text, DIM)
+        self.q("#header-right", Static).update(right)
 
     def render_rows(self):
         ol = self.q("#tickets", OptionList)
@@ -742,7 +770,7 @@ class TvTui(App):
             self._row_keys = keys
             ol.clear_options()
             if not self.views:
-                ol.add_option(Option(Text("\n  No tickets yet.\n  Start some with:  ferry <TICKET>\n", DIM),
+                ol.add_option(Option(Text("\n  No tickets yet.\n  Start some with:  ferry <TICKET>\n  Press E to preview with demo data\n", DIM),
                                      disabled=True))
                 return
             ol.add_options([Option(row_prompt(v, v.key == self.selected, self.frame), id=v.key)
