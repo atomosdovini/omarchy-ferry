@@ -6,7 +6,7 @@ import qs.Ui
 
 // Ferry: the state of your ticket pipeline in the Omarchy bar.
 //
-//   A dot and a count of open tickets. Dot colour: red = needs you or failed, accent = ready, plain = running.
+//   A single dot. Dot colour: red = needs you or failed, accent = ready, plain = running.
 //   The tooltip lists each ticket.
 //
 // Click opens the dashboard in your terminal (or the first-run setup if Ferry isn't configured yet).
@@ -105,8 +105,8 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    labelVisible: root.vertical
-    text: root.configured ? String(root.total) : "!"
+    labelVisible: false
+    text: ""
     fixedWidth: root.vertical ? -1 : Math.ceil(row.implicitWidth + root.scaledMargin * 2)
     fontSize: root.vertical ? Style.font.caption : Style.font.body
     dimmed: root.failed || (root.configured && root.total === 0)
@@ -119,38 +119,28 @@ BarWidget {
 
   readonly property real scaledMargin: Style.spaceReal(button.horizontalMargin)
 
-  // One dot and one number, in theme colours. The dot shows the most urgent state.
+  // Only a dot, in theme colours. Solid = tickets open (colour = most urgent state). Dim ring = nothing open.
   Row {
     id: row
-    visible: !root.vertical
     anchors.centerIn: parent
-    spacing: Style.spaceReal(6)
     opacity: root.failed ? 0.45 : 1
 
     Rectangle {
       id: dot
-      visible: root.configured && root.total > 0
-      width: Style.spaceReal(8)
+      readonly property bool active: root.configured && root.total > 0
+      width: Style.spaceReal(9)
       height: width
       radius: width / 2
-      color: root.tone
-      anchors.verticalCenter: parent.verticalCenter
+      color: active ? root.tone : "transparent"
+      border.width: active ? 0 : Math.max(1, Style.spaceReal(1.5))
+      border.color: root.configured ? root.fg : Commons.Color.accent
+      opacity: active ? 1 : 0.4
       SequentialAnimation on opacity {
-        running: dot.visible && root.counts.running > 0 && root.tone === root.fg
+        running: dot.active && root.tone === root.fg
         loops: Animation.Infinite
         NumberAnimation { to: 0.35; duration: 900 }
         NumberAnimation { to: 1; duration: 900 }
       }
-    }
-    Text {
-      text: !root.configured ? "ferry · set up" : root.total > 0 ? String(root.total) : "ferry"
-      color: root.fg
-      opacity: root.configured && root.total > 0 ? 1 : 0.45
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-      font.pixelSize: root.configured && root.total > 0 ? Style.font.body : Style.font.caption
-      font.bold: root.configured && root.total > 0
-      renderType: Text.NativeRendering
-      anchors.verticalCenter: parent.verticalCenter
     }
   }
 }
