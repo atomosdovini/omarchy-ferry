@@ -723,6 +723,8 @@ class TvTui(App):
         self.notify("Demo data is on." if self.cfg.get("_demo") else "Demo data is off.")
 
     def refresh_data(self):
+        if not self.screen_stack[0].query("#left"):
+            return  # the timer fired before the screen was built or after it was closed
         self.sync_demo()
         views = sorted(load_tickets(self.cfg), key=lambda v: (URGENCY[v.tone], v.key))
         if not views and self.views and self._has_state_files():
