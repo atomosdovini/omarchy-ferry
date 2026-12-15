@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# ferry-tui: terminal dashboard for ferry. Creates $VENV on first run.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+VENV="${XDG_DATA_HOME:-$HOME/.local/share}/ferry/tui-venv"
+STAMP="$VENV/.requirements.sha"
+WANT="$(sha256sum "$ROOT/tui/requirements.txt" | cut -d' ' -f1)"
+
+if [ ! -x "$VENV/bin/python" ] || [ "$(cat "$STAMP" 2>/dev/null)" != "$WANT" ]; then
+  echo "ferry-tui: setting up virtualenv in $VENV ..." >&2
+  rm -rf "$VENV"
+  if ! { python3 -m venv "$VENV" && "$VENV/bin/pip" install --quiet -r "$ROOT/tui/requirements.txt"; }; then
+    rm -rf "$VENV"
+    echo "ferry-tui: could not install dependencies (see error above)" >&2
+    exit 1
+  fi
+  echo "$WANT" > "$STAMP"
+fi
+
+cd "$ROOT"
+# Exit code 75 = the Omarchy theme changed: start again so the dashboard picks up the new colours.
+while true; do
+  rc=0
+  "$VENV/bin/python" -m tui "$@" || rc=$?
+  [ "$rc" -eq 75 ] || exit "$rc"
+done

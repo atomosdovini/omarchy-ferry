@@ -1,0 +1,73 @@
+{
+  "_comment": "Generic starting point. Edit and save as ferry.json (ferry init does this).",
+  "project": {
+    "name": "my-project",
+    "notes": "Describe the stack and conventions the agent should know.",
+    "reviewer_persona": "senior software engineer",
+    "conventions_file": "CLAUDE.md",
+    "ticket_example": "PROJ-123",
+    "repo_id": "main",
+    "other_repos": [],
+    "repo_routing": ""
+  },
+  "repo": "~/code/my-project",
+  "worktrees_dir": "~/ferry/worktrees",
+  "state_dir": "~/.local/state/ferry",
+  "claude_config_dir": "~/.claude",
+  "default_base": "main",
+  "ticket_pattern": "^[A-Z][A-Z0-9]+-\\d+$",
+  "tracker": {
+    "type": "jira",
+    "label": "Jira",
+    "site": "https://your-team.atlassian.net",
+    "cloud_id": "<atlassian cloud id>"
+  },
+  "commit_name": "Your Name",
+  "commit_email": "you@example.com",
+  "copy_files": [
+    ".env.local"
+  ],
+  "runner": {
+    "type": "local",
+    "queue": false
+  },
+  "commands": {
+    "test": {
+      "run": "npm test -- {args}",
+      "help": "run tests: `ferry-run test path/to/file.test.js`"
+    },
+    "lint": {
+      "run": "npm run lint",
+      "help": "lint the project"
+    }
+  },
+  "gate": {
+    "lint": "lint",
+    "test": "test",
+    "lint_description": "lint",
+    "test_map": [
+      {
+        "source": "^src/(.+)\\.js$",
+        "test": "test/\\1.test.js"
+      }
+    ],
+    "test_path_regex": "test/[\\w/.-]+\\.test\\.js",
+    "test_result_regex": "Tests:\\s+\\d+ passed",
+    "source_regex": "^src/.+\\.js$",
+    "test_dir": "test/",
+    "weakened_removed": "^-\\s*(it|test|describe)\\(",
+    "weakened_skips": "^\\+\\s*(xit|xtest|it\\.skip|test\\.skip)\\b",
+    "testing_footer": ""
+  },
+  "pr_notes": [],
+  "guard": {
+    "deny_extra": [
+      "npm",
+      "npx",
+      "yarn",
+      "pnpm",
+      "node"
+    ],
+    "container_ok": []
+  }
+}

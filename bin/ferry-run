@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""ferry-run: run the project's tests, lint and other commands for the current checkout.
+
+Commands come from the "commands" section of ferry.json (see `ferry-run --help` for this project's list).
+They run in the checkout you are in (a ticket worktree or the main checkout), either on this machine
+(runner.type "local") or inside a running container (runner.type "docker"). Unlike `make`, this never runs
+in some other checkout.
+
+  ferry-run <name> [args]     a configured command
+  ferry-run run '<command>'   any command in the project environment (queued when runner.queue is on)
+  ferry-run queue             show the queue
+  ferry-run info              show how this checkout resolves
+
+With runner.queue on, "queued" commands share one resource (typically a test database), so they run one at a
+time in FIFO order across every checkout. Set FERRY_QUEUE_TIMEOUT (seconds) to give up instead of waiting
+forever; a give-up exits 75 without running anything.
+
+runner.private_bundle (optional) gives a ticket its own copy of the dependency store when its manifests differ
+from the base, so a shared dependency volume is never modified from a worktree.
+"""
+
+import fcntl
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ferry_common import (  # noqa: E402
+    dep_files_changed, git, is_ticket, load_config, pid_alive, read_state, run,
+)
+
+EXIT_QUEUE_BUSY = 75
+
+cfg = load_config()
+RUNNER = cfg["runner"]
+DOCKER = RUNNER["type"] == "docker"
+CONTAINER = RUNNER.get("container")
+BUNDLE = RUNNER.get("private_bundle")
+QUEUE_DIR = Path(cfg["state_dir"]) / "queue"
+
+
+def die(msg, code=2):
+    print(f"ferry-run: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+class Checkout:
+    def __init__(self):
+        try:
+            self.top = git(["rev-parse", "--show-toplevel"], os.getcwd())
+            common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], os.getcwd())
+        except subprocess.CalledProcessError:
+            die("not inside a git checkout")
+        repo_git = str(Path(cfg["repo"], ".git").resolve())
+        if str(Path(common).resolve()) != repo_git:
+            die(f"{self.top} is not the {cfg['project']['name']} repo or one of its worktrees")
+        if DOCKER and not self.top.startswith(RUNNER["workspace_dir"] + "/"):
+            die(f"{self.top} is outside {RUNNER['workspace_dir']}, so the container cannot see it")
+        branch = git(["rev-parse", "--abbrev-ref", "HEAD"], self.top)
+        self.is_main = Path(self.top).resolve() == Path(cfg["repo"]).resolve()
+        self.ticket = branch if (not self.is_main and is_ticket(branch, cfg)) else None
+        state = read_state(cfg, self.ticket) if self.ticket else None
+        self.base = os.environ.get("FERRY_BASE") or (state or {}).get("base") or cfg["default_base"]
+        self.bundle_dir = Path(cfg["state_dir"]) / "bundles" / self.ticket if self.ticket else None
+
+    def needs_private_bundle(self, command_text=""):
+        if not BUNDLE or not self.ticket:
+            return False
+        if (self.bundle_dir / ".seeded").exists():
+            return True
+        if BUNDLE.get("mutating_regex") and re.search(BUNDLE["mutating_regex"], command_text):
+            return True
+        return dep_files_changed(self.top, self.base, BUNDLE.get("files"))
+
+
+def ensure_container():
+    if not DOCKER:
+        return
+    result = run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER], check=False)
+    if result.stdout.strip() != "true":
+        die(f"container '{CONTAINER}' is not running. " + (RUNNER.get("start_hint") or "Start it first."))
+    # Make host paths valid inside the container: worktree .git files and every
+    # path ferry hands over are host-absolute.
+    host, inside = RUNNER["workspace_dir"], RUNNER["container_workspace"]
+    if host != inside:
+        run(["docker", "exec", "-u", "root", CONTAINER, "sh", "-c",
+             f'[ -e "$1" ] || ln -s "$2" "$1"', "sh", host, inside])
+
+
+def seed_private_bundle(co):
+    marker = co.bundle_dir / ".seeded"
+    if marker.exists():
+        return
+    print(f"ferry-run: creating private bundle for {co.ticket} (copy of {BUNDLE['seed_from']}, one-time)",
+          file=sys.stderr)
+    script = 'rm -rf "$1" && mkdir -p "$1" && cp -a "$2"/. "$1"/ && touch "$1/.seeded"'
+    argv = (["docker", "exec", CONTAINER] if DOCKER else []) + ["sh", "-c", script, "sh", str(co.bundle_dir),
+                                                                 BUNDLE["seed_from"]]
+    if run(argv, check=False, capture=False).returncode != 0:
+        die("could not seed the private bundle")
+
+
+def exec_argv(co, command, queued, run_id=None, private=False):
+    """argv that runs `command` (a shell string) in this checkout, in a container or locally."""
+    exports = []
+    if queued:
+        exports += [f"export {k}={shlex.quote(str(v))}" for k, v in RUNNER.get("queued_env", {}).items()]
+    if BUNDLE and (private or co.needs_private_bundle(command)):
+        seed_private_bundle(co)
+        exports.append(f"export {BUNDLE['path_env']}={shlex.quote(str(co.bundle_dir))}")
+    if run_id:
+        # Inherited by every child, so the whole run can be found and stopped
+        # if its ferry-run owner dies mid-run.
+        exports.append(f"export FERRY_RUN_ID={run_id}")
+    script = "; ".join(exports + [command])
+    if DOCKER:
+        return ["docker", "exec", "-w", co.top, CONTAINER, "bash", "-c", script]
+    return ["bash", "-c", script]
+
+
+# ---------------------------------------------------------------------------
+# FIFO queue for the shared test database
+# ---------------------------------------------------------------------------
+
+def queue_entries():
+    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    live = []
+    for entry in sorted(QUEUE_DIR.glob("q-*.json")):
+        try:
+            pid = int(entry.stem.split("-")[2])
+        except (IndexError, ValueError):
+            entry.unlink(missing_ok=True)
+            continue
+        if pid_alive(pid):
+            live.append(entry)
+        else:
+            entry.unlink(missing_ok=True)
+    return live
+
+
+def describe(entry):
+    try:
+        data = json.loads(entry.read_text())
+    except (OSError, json.JSONDecodeError):
+        return "?"
+    mins = int((time.time() - data.get("since", time.time())) // 60)
+    return f"{data.get('who', '?')} {data.get('cmd', '')[:60]} ({mins}m)"
+
+
+FIND_RUN = ('for p in /proc/[0-9]*; do tr "\\0" "\\n" < "$p/environ" 2>/dev/null '
+            '| grep -qx "FERRY_RUN_ID=$1" && echo "${p#/proc/}"; done; true')
+
+
+def run_pids(run_id):
+    if not DOCKER:
+        return []
+    out = run(["docker", "exec", CONTAINER, "sh", "-c", FIND_RUN, "sh", run_id], check=False).stdout
+    return [p for p in out.split() if p.isdigit()]
+
+
+def stop_run(run_id):
+    """Stop every container process tagged with run_id (TERM, then KILL)."""
+    if not run_id or not DOCKER:
+        return
+    for sig, wait in (("-TERM", 20), ("-KILL", 5)):
+        pids = run_pids(run_id)
+        if not pids:
+            return
+        run(["docker", "exec", CONTAINER, "kill", sig, *pids], check=False)
+        for _ in range(wait):
+            time.sleep(1)
+            if not run_pids(run_id):
+                return
+
+
+def reap_orphan():
+    """Stop a container run whose ferry-run owner died without cleaning up."""
+    running = QUEUE_DIR / "running.json"
+    if running.exists():
+        try:
+            data = json.loads(running.read_text())
+        except json.JSONDecodeError:
+            data = {}
+        if not pid_alive(data.get("pid")):
+            print("ferry-run: stopping an orphaned run left by a dead process", file=sys.stderr)
+            stop_run(data.get("run_id"))
+        running.unlink(missing_ok=True)
+
+
+class Interrupted(Exception):
+    pass
+
+
+def on_signal(signum, _frame):
+    raise Interrupted(signum)
+
+
+def run_queued(co, command, label, private=False):
+    who = co.ticket or ("main" if co.is_main else Path(co.top).name)
+    me = QUEUE_DIR / f"q-{time.time_ns():020d}-{os.getpid()}.json"
+    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    me.write_text(json.dumps({"who": who, "cmd": label, "pid": os.getpid(), "since": time.time()}))
+    timeout = int(os.environ.get("FERRY_QUEUE_TIMEOUT", "0") or 0)
+    deadline = time.time() + timeout if timeout else None
+    run_id = uuid.uuid4().hex
+    lock = None
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on_signal)
+    try:
+        last_note = 0
+        while True:
+            live = queue_entries()
+            if live and live[0] == me:
+                break
+            if deadline and time.time() > deadline:
+                print(f"ferry-run: queue busy, nothing ran (ahead: {describe(live[0])}). "
+                      "Retry the same command.", file=sys.stderr)
+                return EXIT_QUEUE_BUSY
+            if time.time() - last_note > 60:
+                ahead = live.index(me) if me in live else len(live)
+                print(f"ferry-run: waiting in queue, {ahead} ahead; running: {describe(live[0])}",
+                      file=sys.stderr)
+                last_note = time.time()
+            time.sleep(2)
+        lock = open(QUEUE_DIR / "queue.lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        reap_orphan()
+        (QUEUE_DIR / "running.json").write_text(json.dumps(
+            {"who": who, "cmd": label, "pid": os.getpid(), "run_id": run_id, "since": time.time()}))
+        proc = subprocess.Popen(exec_argv(co, command, queued=True, run_id=run_id, private=private),
+                                cwd=co.top, start_new_session=not DOCKER)
+        try:
+            return proc.wait()
+        except Interrupted:
+            stop_run(run_id)
+            if DOCKER:
+                proc.terminate()
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            return 143
+    except Interrupted:
+        return 143
+    finally:
+        if lock:
+            (QUEUE_DIR / "running.json").unlink(missing_ok=True)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.close()
+        me.unlink(missing_ok=True)
+
+
+def show_queue():
+    live = queue_entries()
+    if not live:
+        print("queue: empty")
+        return 0
+    for i, entry in enumerate(live):
+        print(f"{'running' if i == 0 else f'#{i} wait':>8}  {describe(entry)}")
+    return 0
+
+
+def usage():
+    lines = [__doc__, f"Commands for {cfg['project']['name']} (from {cfg['_source']}):"]
+    for name, c in cfg["commands"].items():
+        flag = " (queued)" if c.get("queued") and RUNNER.get("queue") else ""
+        lines.append(f"  ferry-run {name:<10} {c.get('help') or c['run']}{flag}")
+    return "\n".join(lines)
+
+
+def expand(template, args, base):
+    """Fill {args} and {base} in a command template; args are shell-quoted."""
+    return template.replace("{base}", shlex.quote(base)).replace("{args}", " ".join(shlex.quote(a) for a in args)).strip()
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(usage())
+        return 0
+    sub, args = argv[0], argv[1:]
+    if sub == "queue":
+        return show_queue()
+    co = Checkout()
+    if sub == "info":
+        print(json.dumps({"checkout": co.top, "main": co.is_main, "ticket": co.ticket, "base": co.base,
+                          "runner": RUNNER["type"],
+                          "private_bundle": str(co.bundle_dir) if co.needs_private_bundle() else None},
+                         indent=2))
+        return 0
+    ensure_container()
+    if sub == "run":
+        if len(args) != 1:
+            die("usage: ferry-run run '<command>'")
+        if RUNNER.get("queue"):
+            return run_queued(co, args[0], args[0])
+        return subprocess.call(exec_argv(co, args[0], queued=False), cwd=co.top)
+    command = cfg["commands"].get(sub)
+    if not command:
+        die(f"unknown command '{sub}' (see ferry-run --help)")
+    if command.get("private_bundle") and not co.ticket:
+        die(f"ferry-run {sub} is for ticket worktrees")
+    text = expand(command["run"], args, co.base)
+    label = f"{sub} {' '.join(shlex.quote(a) for a in args)}".strip()
+    if command.get("queued") and RUNNER.get("queue"):
+        return run_queued(co, text, label, private=bool(command.get("private_bundle")))
+    return subprocess.call(exec_argv(co, text, queued=bool(command.get("queued")),
+                                     private=bool(command.get("private_bundle"))), cwd=co.top)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

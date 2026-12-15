@@ -1,0 +1,1575 @@
+#!/usr/bin/env python3
+"""ferry: take tracker tickets from ticket ID to a reviewed pull request, in parallel.
+
+  ferry                                      open the dashboard (everything below is also there)
+  ferry TICKET [TICKET ...] [--base BRANCH]   start tickets (same as `ferry start ...`)
+  ferry status [TICKET]                      overview, or detail for one ticket
+  ferry tui                                  terminal dashboard
+  ferry logs TICKET [-f]                     action log
+  ferry open TICKET                          take over: interactive Claude session in the worktree
+  ferry respond TICKET [-m TEXT | --chat]    answer a NEEDS_INPUT ticket and continue (--chat: in Claude itself)
+  ferry resume TICKET [--skip-review]        continue a stopped/failed/blocked ticket
+  ferry stop TICKET                          stop the worker (resumable)
+  ferry pr TICKET                            open the PR in the browser
+  ferry done TICKET [--force]                after merge: mark the ticket finished
+  ferry cleanup TICKET [--force]             remove worktree, branch, private bundle; archive state
+  ferry queue                                show the shared queue (when runner.queue is on)
+  ferry setup                                interactive first-run wizard (writes ferry.json)
+  ferry init [--profile generic|docker-staging]   write ferry.json from an example
+  ferry doctor                               check prerequisites
+
+Automation stops at READY_FOR_HUMAN. Nothing here merges, approves, deploys or
+pushes anything except the ticket's own branch.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from string import Template
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ferry_common import (  # noqa: E402
+    PROTECTED_BRANCHES, ROOT, atlassian_tools, config_path, dep_files_changed, git, is_ticket, load_config,
+    merge_base, pid_alive, read_state, run, ticket_dir,
+)
+
+cfg = load_config()
+PROJECT = cfg["project"]
+GATE = cfg["gate"]
+RUNNER = cfg["runner"]
+TRACKER = cfg["tracker"]
+STATE_DIR = Path(cfg["state_dir"])
+FERRY_RUN = str(ROOT / "bin" / "ferry-run")
+
+TERMINAL = {"READY_FOR_HUMAN", "DONE", "NEEDS_INPUT", "FAILED", "BLOCKED", "CANCELLED"}
+ICONS = {
+    "QUEUED": "⚪", "FETCHING_CONTEXT": "🔵", "SETTING_UP": "🔵", "CLARIFYING": "🔵", "PLANNING": "🔵", "IMPLEMENTING": "🔵",
+    "FIXING": "🔵", "VALIDATING": "🟡", "REVIEWING": "🟣", "COMMITTING": "🔵", "PUSHING": "🔵",
+    "CREATING_PR": "🔵", "PR_REVIEW": "🟣", "READY_FOR_HUMAN": "🟢", "NEEDS_INPUT": "🟠",
+    "PAUSED_USAGE_LIMIT": "⏸️", "FAILED": "🔴", "BLOCKED": "🔴", "CANCELLED": "⚫", "DONE": "✅",
+}
+PROGRESS = ["QUEUED", "FETCHING_CONTEXT", "SETTING_UP", "CLARIFYING", "PLANNING", "IMPLEMENTING", "VALIDATING", "REVIEWING",
+            "COMMITTING", "PUSHING", "CREATING_PR", "PR_REVIEW", "READY_FOR_HUMAN"]
+SECRET_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+
+
+class UsageLimit(Exception):
+    pass
+
+
+class ClaudeError(Exception):
+    pass
+
+
+class MaxTurns(ClaudeError):
+    pass
+
+
+class Stop(Exception):
+    """Ticket moved to a state the worker must not continue from."""
+
+
+# ---------------------------------------------------------------------------
+# Ticket state
+# ---------------------------------------------------------------------------
+
+class Ticket:
+    def __init__(self, key):
+        self.key = key
+        self.dir = ticket_dir(cfg, key)
+        self.s = read_state(cfg, key) or {}
+
+    @property
+    def worktree(self):
+        return self.s.get("worktree") or str(Path(cfg["worktrees_dir"]) / self.key)
+
+    @property
+    def state(self):
+        return self.s.get("state")
+
+    def save(self):
+        self.s["updated_at"] = now()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.dir / "state.json.tmp"
+        tmp.write_text(json.dumps(self.s, indent=2))
+        tmp.replace(self.dir / "state.json")
+
+    def event(self, msg):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with open(self.dir / "events.log", "a") as fh:
+            fh.write(f"{datetime.now():%Y-%m-%d %H:%M}  {msg}\n")
+        print(f"[{self.key}] {msg}", flush=True)
+
+    def set(self, state, reason=None, event=None):
+        self.s["state"] = state
+        self.s["reason"] = reason
+        self.s.setdefault("history", []).append({"state": state, "at": now(), "reason": reason})
+        self.save()
+        if event:
+            self.event(event)
+
+    def halt(self, state, reason, resume_state=None):
+        self.s["resume_state"] = resume_state or self.state
+        self.set(state, reason, f"{state.replace('_', ' ')}: {reason}")
+        raise Stop()
+
+    def path(self, name):
+        return self.dir / name
+
+    def write(self, name, text):
+        self.path(name).write_text(text)
+
+    def read_json(self, name, default=None):
+        p = self.path(name)
+        return json.loads(p.read_text()) if p.exists() else default
+
+    def write_json(self, name, data):
+        self.write(name, json.dumps(data, indent=2))
+
+    def worker_alive(self):
+        pid = self.s.get("worker_pid")
+        if not pid_alive(pid):
+            return False
+        try:
+            return "ferry" in Path(f"/proc/{pid}/cmdline").read_text()
+        except OSError:
+            return False
+
+
+def now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def runner_help():
+    """Bullet list of `ferry-run` commands for the agent's system prompt, built from the config."""
+    lines = []
+    for name, c in cfg["commands"].items():
+        suffix = " (queued)" if c.get("queued") and RUNNER.get("queue") else ""
+        lines.append(f"- `ferry-run {name} [args]`{suffix}: {c.get('help') or c['run']}")
+    lines.append("- `ferry-run run '<command>'`: any other command in the project environment.")
+    return "\n".join(lines)
+
+
+def project_vars():
+    queue = ("Queued commands wait in a FIFO queue; give those Bash calls `timeout: 600000`. Exit code 75 means "
+             "\"queue busy, nothing ran\". Run the same command again." if RUNNER.get("queue") else "")
+    return {
+        "project_name": PROJECT["name"], "project_notes": PROJECT["notes"],
+        "reviewer_persona": PROJECT["reviewer_persona"], "conventions_file": PROJECT["conventions_file"],
+        "tracker_label": TRACKER["label"], "ticket_example": PROJECT["ticket_example"],
+        "runner_help": runner_help(), "queue_note": queue,
+        "repo_routing": PROJECT["repo_routing"], "repo_id": PROJECT["repo_id"],
+        "lint_command": f"ferry-run {GATE['lint']}" if GATE.get("lint") else "the project's lint",
+        "test_command": f"ferry-run {GATE['test']}" if GATE.get("test") else "the project's tests",
+    }
+
+
+def prompt(name, **values):
+    return Template((ROOT / "prompts" / f"{name}.md").read_text()).safe_substitute(**{**project_vars(), **values})
+
+
+def schema(name):
+    text = (ROOT / "schemas" / f"{name}.json").read_text()
+    if name == "context":
+        data = json.loads(text)
+        repos = [PROJECT["repo_id"], *PROJECT["other_repos"], "other", "unknown"]
+        data["properties"]["target_repo"]["enum"] = repos
+        return json.dumps(data, indent=2)
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Claude runner
+# ---------------------------------------------------------------------------
+
+CURRENT_CHILD = {"proc": None}
+
+
+def guard_settings(t, role):
+    hook = " ".join([
+        "python3", str(ROOT / "hooks" / "guard.py"), "--role", role,
+        "--worktree", t.worktree, "--ticket-dir", str(t.dir),
+        *(["--deny-extra", *cfg["guard"]["deny_extra"]] if cfg["guard"]["deny_extra"] else []),
+        *(["--container-ok", *cfg["guard"]["container_ok"]] if cfg["guard"].get("container_ok") else []),
+        *(["--protect", *cfg["copy_files"]] if cfg["copy_files"] else []),
+    ])
+    settings = {
+        "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook, "timeout": 20}]}]},
+        # Second layer behind the hook.
+        "permissions": {"deny": [
+            "Bash(git push:*)", "Bash(git commit:*)", "Bash(gh pr merge:*)", "Bash(gh pr review:*)",
+            "Bash(gh pr create:*)", "Bash(docker:*)", "Bash(make:*)", "Bash(kubectl:*)",
+        ]},
+    }
+    path = t.path(f"settings-{role}.json")
+    path.write_text(json.dumps(settings, indent=2))
+    return str(path)
+
+
+def session_exists(session_id):
+    return any(Path(cfg["claude_config_dir"], "projects").glob(f"*/{session_id}.jsonl"))
+
+
+def claude_env(t):
+    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+    env.update({
+        "CLAUDE_CONFIG_DIR": cfg["claude_config_dir"],
+        "PATH": f"{ROOT / 'bin'}:{env.get('PATH', '')}",
+        "FERRY_TICKET": t.key,
+        "FERRY_BASE": t.s.get("base", cfg["default_base"]),
+        "FERRY_QUEUE_TIMEOUT": str(RUNNER["queue_timeout"]),
+    })
+    return env
+
+
+def claude(t, role, text, *, kind, out_schema=None, session=None, max_turns=100, timeout=3600):
+    """Run one headless Claude Code turn and return (structured_output or result text, raw json).
+
+    kind: implementer (persistent session), reviewer (fresh, read-only), context (fresh, Jira only).
+    """
+    model_key = {"implementer": "implement", "reviewer": "review", "context": "context"}[kind]
+    if role == "pr_review":
+        model_key = "pr_review"
+    cmd = ["claude", "-p", text, "--output-format", "json",
+           "--model", cfg["models"][model_key], "--max-turns", str(max_turns),
+           "--settings", guard_settings(t, kind)]
+    if cfg["effort"].get(model_key):
+        cmd += ["--effort", cfg["effort"][model_key]]
+    if out_schema:
+        cmd += ["--json-schema", schema(out_schema)]
+    if kind == "implementer":
+        cmd += ["--permission-mode", "bypassPermissions",
+                "--append-system-prompt", prompt("implementer_system", ticket=t.key, ticket_dir=t.dir,
+                                                 worktree=t.worktree, base=t.s.get("base"))]
+        sid = t.s["impl_session"]
+        cmd += ["--resume", sid] if session_exists(sid) else ["--session-id", sid]
+        cwd = t.worktree
+    elif kind == "reviewer":
+        # --restricted: no Bash/code tools, file tools confined to the worktree,
+        # bypassPermissions refused. The reviewer can only read.
+        cmd += ["--restricted", "--tools", "Read,Grep,Glob", "--strict-mcp-config",
+                "--add-dir", str(t.dir), "--session-id", str(uuid.uuid4())]
+        cwd = t.worktree
+    else:
+        cmd += ["--tools", "", "--permission-mode", "dontAsk", "--allowedTools",
+                atlassian_tools("getJiraIssue", "getJiraIssueRemoteIssueLinks"),
+                "--session-id", str(uuid.uuid4())]
+        cwd = str(t.dir)
+
+    runs = t.dir / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_path, err_path = runs / f"{stamp}-{role}.json", runs / f"{stamp}-{role}.err"
+    with open(out_path, "w") as out, open(err_path, "w") as err:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=claude_env(t), stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=err, start_new_session=True)
+        CURRENT_CHILD["proc"] = proc
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait()
+            raise ClaudeError(f"{role}: timed out after {timeout // 60} min")
+        finally:
+            CURRENT_CHILD["proc"] = None
+    raw_text, err_text = out_path.read_text(), err_path.read_text()
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
+        blob = (raw_text + err_text)[-2000:]
+        if re.search(r"usage limit|session limit|rate.?limit|limit reached|hit your", blob, re.I):
+            raise UsageLimit(blob.strip()[-300:])
+        raise ClaudeError(f"{role}: claude exited {proc.returncode} without JSON: {blob.strip()[-500:]}")
+
+    usage = t.s.setdefault("usage", {"runs": 0, "list_price_usd": 0.0, "output_tokens": 0})
+    usage["runs"] += 1
+    usage["list_price_usd"] = round(usage["list_price_usd"] + float(data.get("total_cost_usd") or 0), 4)
+    usage["output_tokens"] += int((data.get("usage") or {}).get("output_tokens") or 0)
+    t.save()
+
+    result_text = str(data.get("result") or "")
+    if data.get("is_error") or data.get("subtype") != "success":
+        blob = result_text + " " + err_text[-1000:] + " " + str(data.get("api_error_status") or "")
+        if re.search(r"usage limit|session limit|rate.?limit|limit reached|hit your|\b429\b", blob, re.I):
+            raise UsageLimit(blob.strip()[:300])
+        if data.get("subtype") == "error_max_turns":
+            raise MaxTurns(f"{role}: reached the turn limit ({max_turns})")
+        raise ClaudeError(f"{role}: {data.get('subtype')}: {blob.strip()[:500]}")
+    if out_schema:
+        structured = data.get("structured_output")
+        if structured is None:
+            try:
+                structured = json.loads(result_text)
+            except json.JSONDecodeError:
+                raise ClaudeError(f"{role}: no structured output returned")
+        return structured, data
+    return result_text, data
+
+
+def implementer(t, role, text, max_turns, timeout):
+    """Implementer turn with a couple of automatic continuations on the turn limit."""
+    for attempt in range(3):
+        try:
+            return claude(t, role, text, kind="implementer", out_schema="implement" if role != "plan" else "plan",
+                          max_turns=max_turns, timeout=timeout)[0]
+        except MaxTurns:
+            if attempt == 2:
+                raise
+            t.event(f"{role}: turn limit reached, continuing the session")
+            text = ("You reached the turn limit. Continue where you left off and finish the task, then return the "
+                    "structured output.")
+
+
+# ---------------------------------------------------------------------------
+# Steps
+# ---------------------------------------------------------------------------
+
+def answers_block(t):
+    answers = t.s.get("answers") or []
+    if not answers:
+        return ""
+    lines = "\n\n".join(f"Q: {a['questions']}\nA: {a['answer']}" for a in answers)
+    return ("\nAnswers from the human to earlier questions (these take precedence). An answer such as \"go\" or "
+            "\"ok\" means: proceed with your stated assumptions. Questions the answer does not mention keep "
+            f"your assumption.\n\n{lines}\n")
+
+
+def step_fetching_context(t):
+    if not t.path("context.json").exists():
+        t.event(f"Fetching {TRACKER['label']} context")
+        ctx, _ = claude(t, "context", prompt("context", ticket=t.key, cloud_id=TRACKER["cloud_id"]),
+                        kind="context", out_schema="context", max_turns=12, timeout=900)
+        if (ctx.get("key") or "").upper() != t.key:
+            raise ClaudeError(f"context: fetched {ctx.get('key')!r} instead of {t.key}")
+        t.write_json("context.json", ctx)
+        t.write("context.md", render_context(t, ctx))
+        t.s["summary"] = ctx.get("summary", "")
+        t.event(f"{TRACKER['label']} context loaded: {ctx.get('summary', '')}")
+    ctx = t.read_json("context.json")
+    if (ctx.get("issue_type") or "").lower() == "epic":
+        t.halt("BLOCKED", "ticket is an Epic; start its stories instead", "FETCHING_CONTEXT")
+    if ctx.get("target_repo") not in (PROJECT["repo_id"], "unknown") and not t.s.get("force_repo"):
+        t.halt("BLOCKED", f"ticket looks like '{ctx.get('target_repo')}' work ({ctx.get('target_repo_reason')}); "
+                          f"ferry is configured for the {PROJECT['repo_id']} repo. Use `ferry resume --force-repo` to override.",
+               "FETCHING_CONTEXT")
+    t.set("SETTING_UP")
+
+
+def render_context(t, ctx):
+    out = [f"# {t.key}: {ctx.get('summary', '')}", "",
+           f"- Link: {TRACKER['site']}/browse/{t.key}",
+           f"- Type: {ctx.get('issue_type', '')} · Status: {ctx.get('status', '')} · Priority: {ctx.get('priority', '')}"]
+    if ctx.get("parent"):
+        out.append(f"- Parent: {ctx['parent'].get('key', '')} {ctx['parent'].get('summary', '')}")
+    for link in ctx.get("linked_issues") or []:
+        out.append(f"- Linked: {link.get('relation', '')} {link.get('key', '')} {link.get('summary', '')}")
+    out += ["", "## Description", "", ctx.get("description", "").strip(), ""]
+    if ctx.get("acceptance_criteria"):
+        out += ["## Acceptance criteria (extracted)", ""] + [f"{i}. {c}" for i, c in
+                                                            enumerate(ctx["acceptance_criteria"], 1)] + [""]
+    if ctx.get("relevant_comments"):
+        out += ["## Relevant comments", ""]
+        for c in ctx["relevant_comments"]:
+            out += [f"**{c.get('author', '')}** ({c.get('date', '')}):", "", c.get("text", "").strip(), ""]
+    if ctx.get("open_questions"):
+        out += ["## Open questions (not answered in the ticket)", ""] + [f"- {q}" for q in ctx["open_questions"]]
+    return "\n".join(out) + "\n"
+
+
+def step_setting_up(t):
+    repo, wt, base = cfg["repo"], Path(t.worktree), t.s["base"]
+    run(["git", "fetch", "--quiet", "origin"], cwd=repo)
+    if run(["git", "rev-parse", "--verify", "--quiet", f"origin/{base}"], cwd=repo, check=False).returncode:
+        t.halt("BLOCKED", f"base branch origin/{base} does not exist", "SETTING_UP")
+    if wt.exists():
+        if git(["rev-parse", "--abbrev-ref", "HEAD"], wt) != t.key:
+            t.halt("BLOCKED", f"{wt} exists but is not on branch {t.key}", "SETTING_UP")
+    else:
+        local = run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{t.key}"], cwd=repo, check=False)
+        remote = run(["git", "ls-remote", "--exit-code", "--heads", "origin", t.key], cwd=repo, check=False)
+        if (local.returncode == 0 or remote.returncode == 0) and not t.s.get("reuse_branch"):
+            where = "locally" if local.returncode == 0 else "on origin"
+            t.halt("BLOCKED", f"branch {t.key} already exists {where}. Use `ferry resume {t.key} "
+                              "--reuse-branch` to build on it.", "SETTING_UP")
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        if local.returncode == 0:
+            run(["git", "worktree", "add", str(wt), t.key], cwd=repo)
+        elif remote.returncode == 0:
+            run(["git", "worktree", "add", "--no-track", "-b", t.key, str(wt), f"origin/{t.key}"], cwd=repo)
+        else:
+            run(["git", "worktree", "add", "--no-track", "-b", t.key, str(wt), f"origin/{base}"], cwd=repo)
+        t.event(f"Worktree created: {wt} (branch {t.key} from origin/{base})")
+    for rel in cfg["copy_files"]:
+        src, dst = Path(repo, rel), wt / rel
+        if src.exists() and not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    t.s["worktree"] = str(wt)
+    t.s["base_sha"] = merge_base(wt, base)
+    t.s.setdefault("impl_session", str(uuid.uuid4()))
+    t.set("CLARIFYING")
+
+
+def format_question(q):
+    opts = "; ".join(q.get("options") or [])
+    return (f"{q['question']}\n  Why it matters: {q.get('why_it_matters', '')}"
+            + (f"\n  Options: {opts}" if opts else "")
+            + f"\n  If not answered: {q.get('assumption', '')}")
+
+
+def step_clarifying(t):
+    t.event("Warm-up and clarifying questions started")
+    result, _ = claude(t, "clarify", prompt("clarify", ticket=t.key, ticket_dir=t.dir), kind="implementer",
+                       out_schema="clarify", max_turns=80, timeout=2700)
+    t.write_json("clarify.json", result)
+    questions = result.get("questions") or []
+    blocking = [q for q in questions if q.get("changes_implementation")]
+    t.s["assumptions"] = [{"question": q["question"], "assumption": q.get("assumption", "")}
+                          for q in questions if not q.get("changes_implementation")]
+    t.event(f"Clarifying questions: {len(questions)} total, {len(blocking)} that change the implementation")
+    if blocking:
+        t.s["questions"] = [format_question(q) for q in blocking]
+        if t.s["assumptions"]:
+            t.s["questions"].append("(Also assumed, no answer needed: "
+                                    + "; ".join(a["question"] for a in t.s["assumptions"]) + ")")
+        t.halt("NEEDS_INPUT", f"{len(blocking)} question(s) that change the implementation", "PLANNING")
+    t.set("PLANNING")
+
+
+def step_planning(t):
+    t.event("Planning started")
+    if not t.path("clarify.json").exists():  # tickets started before the CLARIFYING step existed
+        t.write_json("clarify.json", {"understanding": "", "questions": []})
+    plan = implementer(t, "plan", prompt("plan", ticket=t.key, ticket_dir=t.dir, answers=answers_block(t)),
+                       max_turns=80, timeout=2700)
+    t.write_json("plan.json", plan)
+    t.write("plan.md", plan.get("plan_markdown", ""))
+    t.event("Plan created" + (" (expects dependency changes)" if plan.get("dependency_changes_expected") else "")
+            + (" (expects a migration)" if plan.get("migration_expected") else ""))
+    if plan.get("needs_input"):
+        t.s["questions"] = plan.get("questions") or []
+        t.halt("NEEDS_INPUT", "the plan has open product/architecture questions", "PLANNING")
+    t.set("IMPLEMENTING")
+
+
+def record_impl(t, result):
+    previous = t.read_json("implement.json", {})
+    for key in ("commit_subject", "commit_body", "summary", "implementation_notes", "manual_qa"):
+        if not (result.get(key) or "").strip() and previous.get(key):
+            result[key] = previous[key]
+    t.write_json("implement.json", result)
+    if result.get("status") == "needs_input":
+        t.s["questions"] = result.get("questions") or []
+        t.halt("NEEDS_INPUT", "the implementer needs an answer", t.state)
+    if result.get("status") == "blocked":
+        t.s["questions"] = result.get("questions") or []
+        t.halt("BLOCKED", "; ".join(result.get("questions") or ["implementer reported it is blocked"]), t.state)
+
+
+def step_implementing(t):
+    t.event("Implementation started")
+    result = implementer(t, "implement", prompt("implement", ticket=t.key, ticket_dir=t.dir,
+                                                answers=answers_block(t)), max_turns=250, timeout=7200)
+    record_impl(t, result)
+    t.event("Implementation finished: " + (result.get("summary") or "")[:200])
+    t.set("VALIDATING")
+
+
+def changed_files(t):
+    wt, mb = t.worktree, merge_base(t.worktree, t.s["base"])
+    tracked = git(["diff", "--name-only", "--diff-filter=d", mb], wt).splitlines()
+    untracked = git(["ls-files", "--others", "--exclude-standard"], wt).splitlines()
+    return sorted(set(f for f in tracked + untracked if f))
+
+
+def specs_for(t, files):
+    """Test files to run for the changed files, from gate.test_map / gate.test_path_regex."""
+    wt = Path(t.worktree)
+    path_rx = GATE.get("test_path_regex") or ""
+    specs = set()
+    for f in files:
+        if path_rx and re.fullmatch(path_rx, f):
+            specs.add(f)
+            continue
+        for rule in GATE.get("test_map") or []:
+            m = re.match(rule["source"], f)
+            if m:
+                cand = m.expand(rule["test"])
+                if (wt / cand).exists():
+                    specs.add(cand)
+    if path_rx:
+        impl = t.read_json("implement.json", {})
+        for line in impl.get("tests_run") or []:
+            for m in re.findall(f"({path_rx})", line):
+                if (wt / m).exists():
+                    specs.add(m)
+    return sorted(specs)
+
+
+def weakened_tests(t):
+    if not GATE.get("test_dir"):
+        return []
+    diff = git(["diff", merge_base(t.worktree, t.s["base"]), "--", GATE["test_dir"]], t.worktree)
+    removed = len(re.findall(GATE["weakened_removed"], diff, re.M)) if GATE.get("weakened_removed") else 0
+    added_skips = len(re.findall(GATE["weakened_skips"], diff, re.M)) if GATE.get("weakened_skips") else 0
+    notes = []
+    if removed:
+        notes.append(f"{removed} test example/expectation line(s) were removed or rewritten; check none were weakened.")
+    if added_skips:
+        notes.append(f"{added_skips} skipped/pending test(s) were added.")
+    return notes
+
+
+def run_gate_cmd(t, args, log):
+    """Run ferry-run for the orchestrator's gate. ferry-run exits 2 for setup problems."""
+    proc = subprocess.run([FERRY_RUN, *args], cwd=t.worktree, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, env={k: v for k, v in os.environ.items()
+                                                         if k != "FERRY_QUEUE_TIMEOUT"})
+    log.write(f"$ ferry-run {' '.join(args)}\n{proc.stdout}\n[exit {proc.returncode}]\n\n")
+    if proc.returncode == 2 and proc.stdout.lstrip().startswith("ferry-run:"):
+        t.halt("BLOCKED", proc.stdout.strip().splitlines()[0], "VALIDATING")
+    return proc.returncode, proc.stdout
+
+
+def step_validating(t):
+    files = changed_files(t)
+    if not files:
+        t.halt("FAILED", "the implementation produced no changes", "IMPLEMENTING")
+    specs = specs_for(t, files)
+    n = t.s.get("validation_runs", 0) + 1
+    t.s["validation_runs"] = n
+    parts = ([GATE["lint"]] if GATE.get("lint") else []) + ([f"{len(specs)} test file(s)"] if GATE.get("test") else [])
+    t.event(f"Validation started: {' + '.join(parts) or 'nothing configured'}")
+    failures = []
+    with open(t.path(f"validation-{n}.log"), "w") as log:
+        if GATE.get("lint"):
+            rc, out = run_gate_cmd(t, [GATE["lint"]], log)
+            if rc:
+                failures.append((f"ferry-run {GATE['lint']}", out))
+        if specs and GATE.get("test"):
+            rc, out = run_gate_cmd(t, [GATE["test"], *specs], log)
+            if rc:
+                failures.append((f"ferry-run {GATE['test']} {' '.join(specs)}", out))
+            m = re.search(GATE["test_result_regex"], out) if GATE.get("test_result_regex") else None
+            t.s["last_spec_result"] = m.group(0) if m else None
+    t.s["validated_specs"] = specs
+    t.s["test_notes"] = weakened_tests(t)
+    if GATE.get("test") and not specs and GATE.get("source_regex") and any(re.match(GATE["source_regex"], f) for f in files):
+        t.s["test_notes"].append("Source files changed but no matching test files were found to run.")
+    if failures:
+        rounds = t.s.get("fix_rounds", 0) + 1
+        t.s["fix_rounds"] = rounds
+        if rounds > cfg["max_fix_rounds"]:
+            t.halt("FAILED", f"validation still failing after {cfg['max_fix_rounds']} fix rounds "
+                             f"(see validation-{n}.log)", "FIXING")
+        t.event(f"Validation failed ({', '.join(c for c, _ in failures)}); fix round {rounds}")
+        body = "\n\n".join(f"$ {c}\n```\n{tail(o, 150)}\n```" for c, o in failures)
+        t.s["pending_fix"] = {"kind": "validation", "text": body, "round": rounds}
+        t.set("FIXING")
+        return
+    t.event(f"Validation passed ({t.s.get('last_spec_result') or 'lint only'})")
+    if t.s.get("phase") == "post_pr":
+        t.set("COMMITTING")
+    elif cfg["review_enabled"] and not t.s.get("review_passed"):
+        t.set("REVIEWING")
+    else:
+        t.set("COMMITTING")
+
+
+def tail(text, n):
+    return "\n".join(text.splitlines()[-n:])
+
+
+def step_fixing(t):
+    fix = t.s.get("pending_fix") or {}
+    kind = fix.get("kind")
+    if kind == "validation":
+        text = prompt("fix_validation", output=fix["text"], round=fix.get("round"),
+                      max_rounds=cfg["max_fix_rounds"]) + answers_block(t)
+    elif kind == "review":
+        text = prompt("fix_review", findings=fix["text"], round=fix.get("round"),
+                      max_rounds=cfg["max_review_cycles"], answers=answers_block(t))
+    elif kind == "pr_review":
+        text = prompt("fix_pr_review", findings=fix["text"], ticket=t.key, pr_url=t.s.get("pr_url"),
+                      answers=answers_block(t))
+    else:
+        text = ("Continue the work on this ticket using the human's answers below, then run the relevant specs and "
+                f"`ferry-run lint` and return the structured output.\n{answers_block(t)}")
+    t.event(f"Fixing ({kind or 'human input'})")
+    record_impl(t, implementer(t, f"fix-{kind or 'input'}", text, max_turns=150, timeout=5400))
+    t.s["pending_fix"] = None
+    t.event("Fix applied")
+    t.set("VALIDATING")
+
+
+def full_diff(t, against):
+    wt = t.worktree
+    parts = [git(["diff", against], wt)]
+    for f in git(["ls-files", "--others", "--exclude-standard"], wt).splitlines():
+        proc = run(["git", "diff", "--no-index", "/dev/null", f], cwd=wt, check=False)
+        parts.append(proc.stdout)
+    return "\n".join(p for p in parts if p)
+
+
+def actionable(findings):
+    return [f for f in findings if f.get("severity") in ("blocker", "major") and f.get("confidence") != "low"]
+
+
+def format_findings(findings):
+    return "\n\n".join(
+        f"{i}. [{f.get('severity')}/{f.get('confidence')}] {f.get('title')}\n"
+        f"   Location: {f.get('file', '?')}:{f.get('line', '?')}\n"
+        f"   Evidence: {f.get('evidence', '')}\n"
+        f"   Suggested fix: {f.get('suggested_fix', '')}"
+        for i, f in enumerate(findings, 1))
+
+
+def keep_notes(t, findings):
+    notes = t.s.setdefault("review_notes", [])
+    seen = {n["title"] for n in notes}
+    for f in findings:
+        if f.get("title") not in seen:
+            notes.append({"title": f.get("title"), "severity": f.get("severity"),
+                          "where": f"{f.get('file', '')}:{f.get('line', '')}".strip(":")})
+
+
+def step_reviewing(t):
+    cycle = t.s.get("review_runs", 0) + 1
+    t.s["review_runs"] = cycle
+    diff_file = t.path(f"review-{cycle}.diff")
+    diff_file.write_text(full_diff(t, merge_base(t.worktree, t.s["base"])))
+    previous = ""
+    if cycle > 1:
+        prior = [str(t.path(f"review-{i}.json")) for i in range(1, cycle)]
+        previous = ("- Earlier review rounds: " + ", ".join(prior) + ". The implementer's responses are in "
+                    f"`reviewer_notes` of {t.path('implement.json')}.")
+    t.event(f"Independent review started (round {cycle})")
+    review, _ = claude(t, "review", prompt("review", ticket_dir=t.dir, base=t.s["base"], diff_file=diff_file,
+                                           previous=previous),
+                       kind="reviewer", out_schema="review", max_turns=60, timeout=2700)
+    t.write_json(f"review-{cycle}.json", review)
+    findings = review.get("findings") or []
+    must_fix = actionable(findings)
+    keep_notes(t, [f for f in findings if f not in must_fix])
+    t.event(f"Review round {cycle}: {len(findings)} finding(s), {len(must_fix)} blocking")
+    if not must_fix:
+        t.s["review_passed"] = True
+        t.set("COMMITTING")
+        return
+    done = t.s.get("review_fix_cycles", 0)
+    if done >= cfg["max_review_cycles"]:
+        t.s["questions"] = [f"Unresolved review findings after {done} fix cycles:\n" + format_findings(must_fix)
+                            + "\nReply with instructions, or run `ferry resume --skip-review` to accept as is."]
+        t.s["pending_fix"] = {"kind": "review", "text": format_findings(must_fix), "round": done + 1}
+        t.halt("NEEDS_INPUT", "review findings remain after the maximum fix cycles", "FIXING")
+    t.s["review_fix_cycles"] = done + 1
+    t.s["pending_fix"] = {"kind": "review", "text": format_findings(must_fix), "round": done + 1}
+    t.set("FIXING")
+
+
+def assert_on_ticket_branch(t):
+    branch = git(["rev-parse", "--abbrev-ref", "HEAD"], t.worktree)
+    if branch != t.key or not is_ticket(branch, cfg) or branch in PROTECTED_BRANCHES:
+        t.halt("BLOCKED", f"worktree is on branch {branch!r}, expected {t.key}", t.state)
+
+
+def step_committing(t):
+    assert_on_ticket_branch(t)
+    wt = t.worktree
+    run(["git", "add", "-A"], cwd=wt)
+    staged = git(["diff", "--cached", "--name-only"], wt).splitlines()
+    forbidden = [f for f in staged if f in cfg["copy_files"] or f.startswith(".ferry")]
+    if forbidden:
+        run(["git", "reset", "-q", "--", *forbidden], cwd=wt)
+        t.halt("BLOCKED", f"refusing to commit local secret/config files: {', '.join(forbidden)}", "COMMITTING")
+    if not staged:
+        t.event("Nothing new to commit")
+        finish_or_push(t)
+        return
+    impl = t.read_json("implement.json", {})
+    subject = re.sub(rf"^\s*{re.escape(t.key)}\s*[:\-–]\s*", "", impl.get("commit_subject") or "").strip()
+    subject = subject or t.s.get("summary") or "Implement ticket"
+    message = f"{t.key}: {subject}"
+    if (impl.get("commit_body") or "").strip():
+        message += "\n\n" + impl["commit_body"].strip()
+    if cfg.get("commit_trailer"):
+        message += "\n\n" + cfg["commit_trailer"]
+    message = public_text(t, message)
+    env = {**os.environ, "LEFTHOOK": "0"}
+    subprocess.run(["git", "-c", f"user.name={cfg['commit_name']}", "-c", f"user.email={cfg['commit_email']}",
+                    "commit", "-q", "-F", "-"], cwd=wt, input=message, text=True, check=True, env=env)
+    sha = git(["rev-parse", "--short", "HEAD"], wt)
+    t.event(f"Commit created: {sha} {message.splitlines()[0]}")
+    finish_or_push(t)
+
+
+def finish_or_push(t):
+    if t.s.get("local_only"):
+        t.s["resume_state"] = "PUSHING"
+        t.set("READY_FOR_HUMAN", "local only: committed, not pushed",
+              f"READY FOR HUMAN (local only): inspect {t.worktree}, then `ferry resume {t.key} --push`")
+        return
+    t.set("PUSHING")
+
+
+def step_pushing(t):
+    assert_on_ticket_branch(t)
+    # Explicit refspec: only ever the ticket branch, never a force push.
+    proc = run(["git", "push", "origin", f"HEAD:refs/heads/{t.key}"], cwd=t.worktree, check=False)
+    if proc.returncode:
+        t.halt("BLOCKED", f"git push failed: {(proc.stderr or proc.stdout).strip()[-400:]}", "PUSHING")
+    t.event(f"Branch pushed: origin/{t.key}")
+    sync_staging_copy(t)
+    if t.s.get("pr_number") and (t.s.get("staging_pr_number") or not staging_copy(t)):
+        t.set("PR_REVIEW")
+    else:
+        t.set("CREATING_PR")
+
+
+def staging_copy(t):
+    """The staging_copy settings that apply to this ticket, or None (not configured, or it already targets that)."""
+    sc = cfg.get("staging_copy")
+    if not sc or t.s.get("base") == sc["base"]:
+        return None
+    return sc
+
+
+def staging_branch(t):
+    return t.key + staging_copy(t).get("branch_suffix", "-staging")
+
+
+def staging_worktree(t):
+    return Path(cfg["worktrees_dir"]) / staging_branch(t)
+
+
+def sync_staging_copy(t):
+    """Cherry-pick the ticket's commits not yet copied onto TICKET-staging (cut from origin/<staging base>), push it.
+
+    Only commits made since the last sync are picked, so later fixes reach both branches. A conflict (often
+    db/structure.sql) is left in the staging worktree for a human; `ferry resume KEY --at PUSHING` continues.
+    """
+    sc = staging_copy(t)
+    if not sc:
+        return
+    repo, branch, swt = cfg["repo"], staging_branch(t), staging_worktree(t)
+    if not swt.exists():
+        local = run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo, check=False)
+        remote = run(["git", "ls-remote", "--exit-code", "--heads", "origin", branch], cwd=repo, check=False)
+        if local.returncode == 0:
+            run(["git", "worktree", "add", str(swt), branch], cwd=repo)
+        elif remote.returncode == 0:
+            run(["git", "worktree", "add", "--no-track", "-b", branch, str(swt), f"origin/{branch}"], cwd=repo)
+        else:
+            run(["git", "worktree", "add", "--no-track", "-b", branch, str(swt), f"origin/{sc['base']}"], cwd=repo)
+        t.event(f"Staging copy worktree: {swt} (branch {branch})")
+    if git(["rev-parse", "--abbrev-ref", "HEAD"], swt) != branch:
+        t.halt("BLOCKED", f"{swt} exists but is not on branch {branch}", "PUSHING")
+    resolve = (f"resolve it in {swt} (`git cherry-pick --continue`), then `ferry resume {t.key} --at PUSHING`. "
+               f"{branch} must differ from origin/{sc['base']} only by this ticket's changes")
+    if run(["git", "rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"], cwd=swt, check=False).returncode == 0:
+        t.halt("BLOCKED", f"a cherry-pick onto {branch} is still in progress: {resolve}", "PUSHING")
+    if t.s.get("staging_pending"):
+        # A human finished the conflicted cherry-pick: everything up to that commit is on the copy now.
+        t.s["staging_synced"], t.s["staging_pending"] = t.s["staging_pending"], None
+    head = git(["rev-parse", "HEAD"], t.worktree)
+    start = t.s.get("staging_synced") or t.s.get("base_sha") or merge_base(t.worktree, t.s["base"])
+    commits = git(["rev-list", "--reverse", "--no-merges", f"{start}..{head}"], t.worktree).split()
+    if commits:
+        proc = run(["git", "-c", f"user.name={cfg['commit_name']}", "-c", f"user.email={cfg['commit_email']}",
+                    "cherry-pick", "--empty=drop", *commits], cwd=swt, check=False,
+                   env={**os.environ, "LEFTHOOK": "0"})
+        if proc.returncode:
+            conflicts = git(["diff", "--name-only", "--diff-filter=U"], swt, check=False).split()
+            t.s["staging_pending"] = head
+            what = f"conflicts in {', '.join(conflicts)}" if conflicts else (proc.stderr or proc.stdout).strip()[-300:]
+            t.halt("BLOCKED", f"cherry-pick onto {branch} failed ({what}): {resolve}", "PUSHING")
+        t.event(f"Cherry-picked {len(commits)} commit(s) onto {branch}")
+    proc = run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=swt, check=False)
+    if proc.returncode:
+        t.halt("BLOCKED", f"git push of {branch} failed: {(proc.stderr or proc.stdout).strip()[-400:]}", "PUSHING")
+    t.s["staging_synced"] = head
+    t.save()
+    t.event(f"Branch pushed: origin/{branch}")
+
+
+def public_text(t, text):
+    """Text bound for GitHub (commit, PR title/body) with every trace of this pipeline removed.
+
+    `ferry-run run '<cmd>'` becomes `<cmd>` and `ferry-run <name>` becomes `<name>`. A line that still mentions
+    ferry after that is dropped, and the drop is logged.
+    """
+    text = re.sub(r"ferry-run run (['\"])(.*?)\1", r"\2", text or "")
+    text = re.sub(r"ferry-run\s+", "", text)
+    kept = []
+    for line in text.split("\n"):
+        if re.search(r"ferry", line, re.I):
+            t.event(f"Dropped a line that mentions ferry from the GitHub text: {line.strip()[:120]}")
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def pr_body(t):
+    ctx = t.read_json("context.json", {})
+    impl = t.read_json("implement.json", {})
+    base = t.s["base"]
+    testing = [f"- {GATE['lint_description'].format(base=base)}: passed"] if GATE.get("lint") else []
+    if t.s.get("validated_specs"):
+        testing.append(f"- `{GATE.get('test')}` on {len(t.s['validated_specs'])} targeted test file(s): "
+                       f"{t.s.get('last_spec_result') or 'passed'}")
+        testing += [f"  - `{s}`" for s in t.s["validated_specs"]]
+    testing += [f"- {x}" for x in impl.get("tests_run") or []]
+    if GATE.get("testing_footer"):
+        testing.append(f"- {GATE['testing_footer']}")
+    notes = []
+    if t.s.get("assumptions"):
+        notes.append("**Assumptions to confirm** (the agent's clarifying questions that were not escalated):")
+        notes += [f"- {a['question']} → assumed: {a['assumption']}" for a in t.s["assumptions"]]
+        notes.append("")
+    if t.s.get("answers"):
+        notes.append("**Answered during the run:**")
+        notes += [f"- {a['answer'].strip()}" for a in t.s["answers"]]
+        notes.append("")
+    if impl.get("reviewer_notes"):
+        notes.append(impl["reviewer_notes"].strip())
+    for n in t.s.get("review_notes") or []:
+        notes.append(f"- Non-blocking review note ({n['severity']}): {n['title']}"
+                     + (f" — `{n['where']}`" if n.get("where") else ""))
+    notes += [f"- ⚠️ {n}" for n in t.s.get("test_notes") or []]
+    changed = changed_files(t) if Path(t.worktree).exists() else []
+    for rule in cfg["pr_notes"]:
+        if any(re.search(rule["if_changed"], f) for f in changed):
+            notes.append(f"- {rule['note']}")
+    review_runs = t.s.get("review_runs", 0)
+    notes.append(f"- Claude Code implementation, {review_runs} independent review round(s). "
+                 "Not approved or merged automatically.")
+    return public_text(t, "\n".join([
+        f"## {TRACKER['label']}", "", f"[{t.key}]({TRACKER['site']}/browse/{t.key}): {ctx.get('summary', '')}", "",
+        "## Summary", "", (impl.get("summary") or "").strip(), "",
+        "## Implementation", "", (impl.get("implementation_notes") or "").strip(), "",
+        "## Testing", "", *testing, "",
+        "## Manual QA", "", (impl.get("manual_qa") or "").strip(), "",
+        "## Notes", "", *notes, "",
+        "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+    ]))
+
+
+def open_pr(t, head, base, title, body_name, body):
+    """Number and URL of the open PR head → base, created as a draft if there is none."""
+    wt = t.worktree
+    existing = run(["gh", "pr", "list", "--head", head, "--state", "open", "--json", "number,url,baseRefName"],
+                   cwd=wt, check=False)
+    prs = json.loads(existing.stdout or "[]") if existing.returncode == 0 else []
+    if prs:
+        if prs[0].get("baseRefName") not in (None, base):
+            t.halt("BLOCKED", f"open PR #{prs[0]['number']} for {head} targets {prs[0]['baseRefName']}, "
+                              f"expected {base}. Retarget or close it, then `ferry resume {t.key}`", "CREATING_PR")
+        t.event(f"Using existing PR #{prs[0]['number']} ({head} → {base})")
+        return prs[0]["number"], prs[0]["url"]
+    t.write(body_name, body)
+    proc = run(["gh", "pr", "create", "--draft", "--base", base, "--head", head, "--title", title,
+                "--body-file", str(t.path(body_name))], cwd=wt, check=False)
+    if proc.returncode:
+        t.halt("BLOCKED", f"gh pr create failed: {(proc.stderr or proc.stdout).strip()[-400:]}", "CREATING_PR")
+    url = proc.stdout.strip().splitlines()[-1]
+    number = int(url.rstrip("/").rsplit("/", 1)[-1])
+    t.event(f"PR #{number} created (draft, {head} → {base}): {url}")
+    return number, url
+
+
+def pr_title(t):
+    impl = t.read_json("implement.json", {})
+    subject = re.sub(rf"^\s*{re.escape(t.key)}\s*[:\-–]\s*", "", impl.get("commit_subject") or "").strip()
+    return public_text(t, f"{t.key}: {subject or t.s.get('summary', '')}")
+
+
+def staging_pr_body(t):
+    sc = staging_copy(t)
+    return (f"Copy of #{t.s['pr_number']} for QA on `{sc['base']}`: the same commits, cherry-picked onto "
+            f"`{sc['base']}`. Review and merge the official PR; fixes go to both branches.\n\n{pr_body(t)}")
+
+
+def step_creating_pr(t):
+    if not t.s.get("pr_number"):
+        t.s["pr_number"], t.s["pr_url"] = open_pr(t, t.key, t.s["base"], pr_title(t), "pr-body.md", pr_body(t))
+        t.save()
+    sc = staging_copy(t)
+    if sc and not t.s.get("staging_pr_number"):
+        t.s["staging_pr_number"], t.s["staging_pr_url"] = open_pr(
+            t, staging_branch(t), sc["base"], pr_title(t) + sc.get("title_suffix", " (staging)"),
+            "pr-body-staging.md", staging_pr_body(t))
+    t.set("PR_REVIEW")
+
+
+def step_pr_review(t):
+    wt, number = t.worktree, str(t.s["pr_number"])
+    if cfg["pr_review_enabled"] and not t.s.get("skip_pr_review"):
+        n = t.s.get("pr_review_runs", 0) + 1
+        t.s["pr_review_runs"] = n
+        body = run(["gh", "pr", "view", number, "--json", "body", "--jq", ".body"], cwd=wt).stdout
+        diff = run(["gh", "pr", "diff", number], cwd=wt).stdout
+        t.write(f"pr-review-{n}.body.md", body)
+        t.write(f"pr-review-{n}.diff", diff)
+        t.event(f"PR review started (round {n})")
+        review, _ = claude(t, "pr_review", prompt("pr_review", ticket=t.key, ticket_dir=t.dir, pr_url=t.s["pr_url"],
+                                                  body_file=t.path(f"pr-review-{n}.body.md"),
+                                                  diff_file=t.path(f"pr-review-{n}.diff")),
+                           kind="reviewer", out_schema="review", max_turns=40, timeout=2400)
+        t.write_json(f"pr-review-{n}.json", review)
+        findings = review.get("findings") or []
+        must_fix = actionable(findings)
+        keep_notes(t, [f for f in findings if f not in must_fix])
+        t.event(f"PR review round {n}: {len(findings)} finding(s), {len(must_fix)} blocking")
+        if must_fix:
+            done = t.s.get("pr_fix_rounds", 0)
+            t.s["pending_fix"] = {"kind": "pr_review", "text": format_findings(must_fix), "round": done + 1}
+            if done >= cfg["max_pr_review_rounds"]:
+                t.s["questions"] = ["Unresolved PR review findings:\n" + format_findings(must_fix)]
+                t.halt("NEEDS_INPUT", "PR review findings remain after the maximum fix rounds", "FIXING")
+            t.s["pr_fix_rounds"] = done + 1
+            t.s["phase"] = "post_pr"
+            t.set("FIXING")
+            return
+        t.event("PR review passed")
+    t.write("pr-body.md", pr_body(t))
+    run(["gh", "pr", "edit", number, "--body-file", str(t.path("pr-body.md"))], cwd=wt, check=False)
+    run(["gh", "pr", "ready", number], cwd=wt, check=False)
+    ready = f"PR #{number} {t.s['pr_url']}"
+    if staging_copy(t) and t.s.get("staging_pr_number"):
+        staging_number = str(t.s["staging_pr_number"])
+        t.write("pr-body-staging.md", staging_pr_body(t))
+        run(["gh", "pr", "edit", staging_number, "--body-file", str(t.path("pr-body-staging.md"))], cwd=wt,
+            check=False)
+        run(["gh", "pr", "ready", staging_number], cwd=wt, check=False)
+        ready += f" + staging copy PR #{staging_number} {t.s['staging_pr_url']}"
+    t.set("READY_FOR_HUMAN", event=f"READY FOR HUMAN: {ready}")
+
+
+def step_paused(t):
+    wait_until = t.s.get("paused_until", 0)
+    while time.time() < wait_until:
+        time.sleep(min(60, max(1, wait_until - time.time())))
+    t.event("Retrying after usage limit pause")
+    t.set(t.s.get("resume_state") or "PLANNING")
+
+
+STEPS = {
+    "QUEUED": lambda t: t.set("FETCHING_CONTEXT"),
+    "FETCHING_CONTEXT": step_fetching_context,
+    "SETTING_UP": step_setting_up,
+    "CLARIFYING": step_clarifying,
+    "PLANNING": step_planning,
+    "IMPLEMENTING": step_implementing,
+    "VALIDATING": step_validating,
+    "FIXING": step_fixing,
+    "REVIEWING": step_reviewing,
+    "COMMITTING": step_committing,
+    "PUSHING": step_pushing,
+    "CREATING_PR": step_creating_pr,
+    "PR_REVIEW": step_pr_review,
+    "PAUSED_USAGE_LIMIT": step_paused,
+}
+
+
+# ---------------------------------------------------------------------------
+# Worker
+# ---------------------------------------------------------------------------
+
+def acquire_slot(t):
+    slots = STATE_DIR / "slots"
+    slots.mkdir(parents=True, exist_ok=True)
+    noted = False
+    while True:
+        for i in range(cfg["max_concurrent"]):
+            fh = open(slots / f"slot-{i}.lock", "w")
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fh
+            except BlockingIOError:
+                fh.close()
+        if not noted:
+            t.event(f"Waiting for a free slot (max {cfg['max_concurrent']} tickets at once)")
+            noted = True
+        time.sleep(20)
+
+
+def on_term(_signum, _frame):
+    proc = CURRENT_CHILD.get("proc")
+    if proc and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    raise KeyboardInterrupt()
+
+
+def work(key):
+    t = Ticket(key)
+    t.s["worker_pid"] = os.getpid()
+    t.save()
+    signal.signal(signal.SIGTERM, on_term)
+    slot = acquire_slot(t)
+    try:
+        while t.state not in TERMINAL:
+            current = t.state
+            try:
+                STEPS[current](t)
+            except Stop:
+                break
+            except UsageLimit as exc:
+                t.s["resume_state"] = current
+                t.s["paused_until"] = time.time() + 15 * 60
+                t.set("PAUSED_USAGE_LIMIT", str(exc)[:200], "Usage limit reached; pausing 15 minutes")
+            except KeyboardInterrupt:
+                t.s["resume_state"] = current
+                t.set("CANCELLED", "stopped by user", "Stopped")
+                break
+            except (ClaudeError, subprocess.CalledProcessError, OSError, KeyError, ValueError) as exc:
+                detail = exc.stderr if isinstance(exc, subprocess.CalledProcessError) else ""
+                attempts = t.s.get("step_errors", {}).get(current, 0) + 1
+                t.s.setdefault("step_errors", {})[current] = attempts
+                if attempts < 2 and isinstance(exc, ClaudeError):
+                    t.event(f"{current} error, retrying once: {str(exc)[:300]}")
+                    t.save()
+                    time.sleep(30)
+                    continue
+                t.s["resume_state"] = current
+                t.set("FAILED", f"{type(exc).__name__}: {str(exc)[:300]} {str(detail or '')[:300]}".strip(),
+                      f"FAILED in {current}: {str(exc)[:300]}")
+                break
+    finally:
+        t.s["worker_pid"] = None
+        t.save()
+        slot.close()
+
+
+def spawn(t):
+    """Start the ticket's worker detached from this terminal (systemd user unit, else setsid)."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    log = t.path("worker.log")
+    argv = [sys.executable, str(ROOT / "ferry"), "_work", t.key]
+    if shutil.which("systemd-run"):
+        unit = f"ferry-{t.key}"
+        run(["systemctl", "--user", "reset-failed", unit], check=False)
+        env_args = []
+        for k in ("PATH", "HOME", "USER", "LANG", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+                  "GH_TOKEN", "GITHUB_TOKEN"):
+            if os.environ.get(k):
+                env_args.append(f"--setenv={k}={os.environ[k]}")
+        proc = run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
+                    f"--working-directory={STATE_DIR}", f"--property=StandardOutput=append:{log}",
+                    f"--property=StandardError=append:{log}", *env_args, *argv], check=False)
+        if proc.returncode == 0:
+            return
+        print(f"systemd-run failed ({proc.stderr.strip()}); starting with setsid", file=sys.stderr)
+    with open(log, "a") as fh:
+        subprocess.Popen(argv, stdout=fh, stderr=fh, stdin=subprocess.DEVNULL, start_new_session=True,
+                         cwd=STATE_DIR)
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def cmd_start(args):
+    for key in [k.upper() for k in args.tickets]:
+        if not is_ticket(key, cfg):
+            print(f"✗ {key}: not a ticket key (expected {cfg['ticket_pattern']})")
+            continue
+        t = Ticket(key)
+        if t.s:
+            if t.worker_alive():
+                print(f"• {key}: already running ({t.state})")
+            else:
+                print(f"• {key}: already known ({t.state}). Use `ferry resume {key}` or `ferry status {key}`.")
+            continue
+        t.s = {"ticket": key, "state": "QUEUED", "base": args.base or cfg["default_base"], "created_at": now(),
+               "reuse_branch": args.reuse_branch, "force_repo": args.force_repo, "local_only": args.local,
+               "worktree": str(Path(cfg["worktrees_dir"]) / key)}
+        t.save()
+        t.event(f"Queued (base {t.s['base']})")
+        if args.foreground:
+            work(key)
+        else:
+            spawn(t)
+            print(f"✓ {key} started → {t.worktree}")
+    if not args.foreground:
+        print("\nFollow with: ferry status   ·   ferry logs <TICKET> -f")
+
+
+def all_tickets():
+    base = STATE_DIR / "tickets"
+    return sorted(p.name for p in base.iterdir() if (p / "state.json").exists()) if base.exists() else []
+
+
+def progress_bar(state, width=16):
+    state = {"DONE": "READY_FOR_HUMAN", "FIXING": "IMPLEMENTING"}.get(state, state)
+    idx = PROGRESS.index(state) if state in PROGRESS else 0
+    filled = round(width * idx / (len(PROGRESS) - 1))
+    return "█" * filled + "░" * (width - filled)
+
+
+def status_summary(keys):
+    """Machine-readable overview for the bar widget: counts by group plus one entry per ticket."""
+    tickets, counts = [], {"running": 0, "needs_input": 0, "ready": 0, "problem": 0}
+    for key in keys:
+        t = Ticket(key)
+        s, state = t.s, t.s["state"]
+        stalled = state not in TERMINAL and not t.worker_alive()
+        if state == "NEEDS_INPUT":
+            group = "needs_input"
+        elif state == "READY_FOR_HUMAN":
+            group = "ready"
+        elif state in ("FAILED", "BLOCKED", "PAUSED_USAGE_LIMIT") or stalled:
+            group = "problem"
+        elif state in TERMINAL:
+            group = None  # DONE / CANCELLED
+        else:
+            group = "running"
+        if group:
+            counts[group] += 1
+        tickets.append({"key": key, "state": state, "group": group, "summary": s.get("summary", ""),
+                        "pr_url": s.get("pr_url", ""), "stalled": stalled})
+    return {"configured": cfg["_configured"], "counts": counts, "tickets": tickets}
+
+
+def cmd_status(args):
+    if args.ticket:
+        t = Ticket(args.ticket.upper())
+        if not t.s:
+            sys.exit(f"unknown ticket {args.ticket}")
+        s = t.s
+        print(f"{t.key}  {ICONS.get(s['state'], '')} {s['state']}   {s.get('summary', '')}")
+        for k in ("reason", "base", "worktree", "pr_url", "staging_pr_url", "impl_session", "resume_state"):
+            if s.get(k):
+                print(f"  {k:<13} {s[k]}")
+        print(f"  {'worker':<13} {'running (pid ' + str(s['worker_pid']) + ')' if t.worker_alive() else 'not running'}")
+        print(f"  {'rounds':<13} fix {s.get('fix_rounds', 0)} · review {s.get('review_runs', 0)} "
+              f"· pr review {s.get('pr_review_runs', 0)}")
+        if s.get("usage"):
+            u = s["usage"]
+            print(f"  {'usage':<13} {u['runs']} claude runs · {u['output_tokens']:,} output tokens "
+                  f"· ${u['list_price_usd']} at API list price (covered by Max)")
+        if s.get("questions") and s["state"] == "NEEDS_INPUT":
+            print("\n  Questions:")
+            for q in s["questions"]:
+                print("   - " + q.replace("\n", "\n     "))
+            print(f"\n  Answer with: ferry respond {t.key}")
+        log = t.path("events.log")
+        if log.exists():
+            print("\n  Recent:")
+            for line in log.read_text().splitlines()[-12:]:
+                print("   " + line)
+        return
+    keys = all_tickets()
+    if getattr(args, "json", False):
+        print(json.dumps(status_summary(keys)))
+        return
+    if not cfg["_configured"]:
+        print("Ferry is not configured yet. Run: ferry setup")
+        return
+    if not keys:
+        print(f"No tickets. Start some with: ferry {PROJECT['ticket_example']}")
+        return
+    for key in keys:
+        t = Ticket(key)
+        s, state = t.s, t.s["state"]
+        stalled = state not in TERMINAL and not t.worker_alive()
+        label = state.replace("_", " ")
+        extra = f"PR #{s['pr_number']}" if s.get("pr_number") else ""
+        if stalled:
+            extra = f"⚠ worker not running → ferry resume {key}"
+        elif state in ("NEEDS_INPUT", "FAILED", "BLOCKED", "PAUSED_USAGE_LIMIT") and s.get("reason"):
+            extra = (s["reason"] or "")[:70]
+        at = s.get("resume_state") if state in TERMINAL - {"READY_FOR_HUMAN", "DONE"} else state
+        print(f"{key:<9} {progress_bar(at or state)}  {ICONS.get(state, ' ')} {label:<18} {extra}")
+    print(flush=True)
+    if RUNNER.get("queue"):
+        subprocess.call([FERRY_RUN, "queue"])
+
+
+def cmd_logs(args):
+    t = Ticket(args.ticket.upper())
+    log = t.path("events.log")
+    if not log.exists():
+        sys.exit(f"no log for {t.key}")
+    if args.follow:
+        os.execvp("tail", ["tail", "-n", "50", "-f", str(log)])
+    print(log.read_text(), end="")
+
+
+def require_idle(t):
+    if not t.s:
+        sys.exit(f"unknown ticket {t.key}")
+    if t.worker_alive():
+        sys.exit(f"{t.key} is running ({t.state}). Stop it first: ferry stop {t.key}")
+
+
+def cmd_resume(args):
+    t = Ticket(args.ticket.upper())
+    require_idle(t)
+    if args.push and t.s.get("local_only"):
+        t.s["local_only"] = False
+        t.set("PUSHING", None, "Resumed: pushing and opening the PR")
+        spawn(t)
+        print(f"✓ {t.key}: pushing and opening the PR")
+        return
+    if t.state == "READY_FOR_HUMAN":
+        sys.exit(f"{t.key} is ready for human review: {t.s.get('pr_url') or t.worktree}")
+    if t.state == "DONE":
+        sys.exit(f"{t.key} is done. Use --at STATE to reopen it, e.g. --at IMPLEMENTING")
+    if t.state == "NEEDS_INPUT" and not args.skip_review:
+        sys.exit(f"{t.key} is waiting for answers. Use: ferry respond {t.key}")
+    if args.reuse_branch:
+        t.s["reuse_branch"] = True
+    if args.force_repo:
+        t.s["force_repo"] = True
+    if args.skip_review:
+        # Accept the remaining findings: commit what is there and finish.
+        t.s["review_passed"] = True
+        t.s["pending_fix"] = None
+        if t.s.get("pr_number"):
+            t.s["skip_pr_review"] = True
+        target = "COMMITTING"
+    elif args.at:
+        target = args.at.upper()
+        if target not in STEPS:
+            sys.exit(f"unknown state {args.at}; one of: {', '.join(STEPS)}")
+        if target == "VALIDATING":
+            t.s["pending_fix"] = None
+    elif t.state in TERMINAL or t.state == "PAUSED_USAGE_LIMIT":
+        target = t.s.get("resume_state") or "QUEUED"
+    else:
+        target = t.state  # the worker died mid-step; redo that step
+    if target not in STEPS:
+        target = "QUEUED"
+    t.s["fix_rounds"] = 0
+    t.s["step_errors"] = {}
+    t.set(target, None, f"Resumed at {target}")
+    spawn(t)
+    print(f"✓ {t.key} resumed at {target}")
+
+
+CHAT_ANSWER = "Answered in the Claude session itself (ferry respond --chat): the answers are in the conversation history."
+
+
+def chat_answer(t, questions):
+    """Answer inside the ticket's own Claude session: the implementer resumes that session, so the
+    conversation is the answer. Returns a marker answer, or None when the human left it waiting."""
+    sid = t.s.get("impl_session")
+    if not sid or not session_exists(sid):
+        print(f"{t.key} has no Claude session yet; opening the editor instead")
+        return None
+    kickoff = ("The human running ferry is here to answer your open questions in person. Restate them briefly, "
+               "one at a time, and wait for the answers. Do not start implementing: the ferry pipeline resumes "
+               "on its own afterwards.\n\nOpen questions:\n" + questions)
+    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+    env["CLAUDE_CONFIG_DIR"] = cfg["claude_config_dir"]
+    env["PATH"] = f"{ROOT / 'bin'}:{env.get('PATH', '')}"
+    subprocess.call(["claude", "--resume", sid, kickoff], cwd=t.worktree, env=env)
+    if not interactive():
+        return CHAT_ANSWER
+    try:
+        reply = input(f"\nResume {t.key} with what you told Claude? [Y/n] ").strip().lower()
+    except EOFError:
+        reply = ""
+    if reply in ("n", "no"):
+        print(f"{t.key} left waiting; run `ferry respond {t.key} --chat` again when ready")
+        return None
+    return CHAT_ANSWER
+
+
+def cmd_respond(args):
+    t = Ticket(args.ticket.upper())
+    require_idle(t)
+    if t.state not in ("NEEDS_INPUT", "BLOCKED"):
+        sys.exit(f"{t.key} is not waiting for input ({t.state})")
+    questions = "\n".join(t.s.get("questions") or [t.s.get("reason") or ""])
+    answer = args.message
+    if not answer and args.chat:
+        answer = chat_answer(t, questions)
+    if not answer:
+        path = t.path("answer.md")
+        path.write_text("\n\n# --- Write your answer above. Lines starting with # are ignored. ---\n" +
+                        "\n".join("# " + line for line in questions.splitlines()) + "\n")
+        subprocess.call([os.environ.get("EDITOR", "vi"), str(path)])
+        answer = "\n".join(l for l in path.read_text().splitlines() if not l.startswith("#")).strip()
+    if not answer:
+        sys.exit("empty answer; nothing changed")
+    t.s.setdefault("answers", []).append({"questions": questions, "answer": answer, "at": now()})
+    t.s["questions"] = []
+    target = t.s.get("resume_state") or "PLANNING"
+    if target not in STEPS:
+        target = "PLANNING"
+    t.s["fix_rounds"] = 0
+    t.set(target, None, f"Answer received; resuming at {target}")
+    spawn(t)
+    print(f"✓ {t.key} resumed at {target}")
+
+
+def cmd_stop(args):
+    t = Ticket(args.ticket.upper())
+    if not t.worker_alive():
+        print(f"{t.key} has no running worker ({t.state})")
+        return
+    os.kill(int(t.s["worker_pid"]), signal.SIGTERM)
+    print(f"Stopping {t.key}… (resume later with: ferry resume {t.key})")
+
+
+def cmd_open(args):
+    t = Ticket(args.ticket.upper())
+    require_idle(t)
+    if not t.s.get("impl_session") or not session_exists(t.s["impl_session"]):
+        print(f"No implementation session yet; opening a new Claude session in {t.worktree}")
+        argv = ["claude"]
+    else:
+        argv = ["claude", "--resume", t.s["impl_session"]]
+    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+    env["CLAUDE_CONFIG_DIR"] = cfg["claude_config_dir"]
+    env["PATH"] = f"{ROOT / 'bin'}:{env.get('PATH', '')}"
+    os.chdir(t.worktree)
+    os.execvpe("claude", argv, env)
+
+
+def cmd_pr(args):
+    t = Ticket(args.ticket.upper())
+    if not t.s.get("pr_number"):
+        sys.exit(f"{t.key} has no PR yet ({t.state})")
+    print(t.s["pr_url"])
+    if t.s.get("staging_pr_url"):
+        print(f"{t.s['staging_pr_url']}  (staging copy)")
+    subprocess.call(["gh", "pr", "view", str(t.s["pr_number"]), "--web"], cwd=t.worktree)
+
+
+def pr_state(t):
+    return run(["gh", "pr", "view", str(t.s["pr_number"]), "--json", "state", "--jq", ".state"],
+               cwd=cfg["repo"], check=False).stdout.strip()
+
+
+def cmd_done(args):
+    """Mark a ticket finished once its PR is merged (the human's last step; nothing is removed)."""
+    t = Ticket(args.ticket.upper())
+    require_idle(t)
+    if t.state == "DONE":
+        print(f"{t.key} is already done")
+        return
+    if t.state != "READY_FOR_HUMAN" and not args.force:
+        sys.exit(f"{t.key} is {t.state}, not READY_FOR_HUMAN. Use --force to mark it done anyway.")
+    if t.s.get("pr_number"):
+        state = pr_state(t) if not args.force else "MERGED"
+        if state != "MERGED":
+            sys.exit(f"PR #{t.s['pr_number']} is {state or 'unknown'}, not MERGED. Use --force to mark it done anyway.")
+        how = f"PR #{t.s['pr_number']} merged"
+    else:
+        how = "no PR (local-only ticket)"
+    t.set("DONE", None, f"DONE: {how}")
+    print(f"✓ {t.key} done ({how}). Remove its worktree and branch with: ferry cleanup {t.key}")
+
+
+def cmd_cleanup(args):
+    t = Ticket(args.ticket.upper())
+    require_idle(t)
+    wt = Path(t.worktree)
+    if t.s.get("pr_number") and not args.force and t.state != "DONE":
+        state = pr_state(t)
+        if state != "MERGED":
+            sys.exit(f"PR #{t.s['pr_number']} is {state or 'unknown'}, not MERGED. Use --force to clean up anyway.")
+    elif not t.s.get("pr_number") and not args.force and t.state != "DONE":
+        sys.exit(f"{t.key} has no PR. Use --force to discard its worktree and branch.")
+    if wt.exists():
+        dirty = git(["status", "--porcelain"], wt)
+        if dirty and not args.force:
+            sys.exit(f"{wt} has uncommitted changes. Use --force to discard them.")
+        run(["git", "worktree", "remove", *(["--force"] if args.force else []), str(wt)], cwd=cfg["repo"])
+    if staging_copy(t):
+        # The staging copy only holds cherry-picks of pushed commits; nothing of its own to lose.
+        swt = staging_worktree(t)
+        if swt.exists():
+            run(["git", "worktree", "remove", "--force", str(swt)], cwd=cfg["repo"], check=False)
+        run(["git", "branch", "-D", staging_branch(t)], cwd=cfg["repo"], check=False)
+    run(["git", "worktree", "prune"], cwd=cfg["repo"], check=False)
+    run(["git", "branch", "-D", t.key], cwd=cfg["repo"], check=False)
+    bundle = STATE_DIR / "bundles" / t.key
+    if bundle.exists():
+        shutil.rmtree(bundle, ignore_errors=True)
+    archive = STATE_DIR / "archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(t.dir), str(archive / f"{t.key}-{datetime.now():%Y%m%d-%H%M%S}"))
+    print(f"✓ {t.key} cleaned up (worktree, local branch, private bundle; state archived)")
+
+
+def cmd_init(args):
+    """Write ferry.json from an example profile (generic by default)."""
+    target = config_path()
+    source = ROOT / "examples" / f"{args.profile}.json"
+    if not source.exists():
+        names = ", ".join(p.stem for p in (ROOT / "examples").glob("*.json"))
+        sys.exit(f"unknown profile {args.profile!r}; one of: {names}")
+    if target.exists() and not args.force:
+        sys.exit(f"{target} already exists (use --force to overwrite)")
+    data = json.loads(source.read_text())
+    data.pop("_comment", None)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(data, indent=2) + "\n")
+    print(f"✓ wrote {target} from the {args.profile} profile. Edit it, then run: ferry doctor")
+
+
+def cmd_setup(args):
+    """Interactive first-run wizard: writes ferry.json, links the commands onto PATH, runs the checks."""
+    import ferry_setup
+    if not interactive():
+        sys.exit("ferry setup needs a terminal. Use `ferry init` to write a file you edit by hand.")
+
+    def ask(question, default=""):
+        shown = f" [{default}]" if default else ""
+        try:
+            return input(f"? {question}{shown}: ").strip() or default
+        except EOFError:
+            sys.exit("\nsetup cancelled")
+
+    cfg_new = ferry_setup.run_setup(ask, print, config_path(), force=args.force)
+    if cfg_new is None:
+        return
+    if ask("Put ferry, ferry-run and ferry-tui on your PATH (symlinks in ~/.local/bin)?", "yes").lower() in ("y", "yes"):
+        bindir = Path.home() / ".local" / "bin"
+        bindir.mkdir(parents=True, exist_ok=True)
+        for name, src in (("ferry", ROOT / "ferry"), ("ferry-run", ROOT / "bin" / "ferry-run"),
+                          ("ferry-tui", ROOT / "bin" / "ferry-tui")):
+            link = bindir / name
+            if link.is_symlink() or not link.exists():
+                link.unlink(missing_ok=True)
+                link.symlink_to(src)
+                print(f"✓ {link} -> {src}")
+            else:
+                print(f"! {link} exists and is not a symlink; left alone")
+    print("\nNext: checking your setup.\n")
+    os.environ["FERRY_CONFIG"] = str(config_path())
+    os.execv(sys.executable, [sys.executable, str(ROOT / "ferry"), "doctor"])
+
+
+def cmd_doctor(_args):
+    ok = True
+
+    def check(label, passed, hint=""):
+        nonlocal ok
+        ok &= bool(passed)
+        print(f"{'✓' if passed else '✗'} {label}" + ("" if passed else f"  → {hint}"))
+
+    check("claude on PATH", shutil.which("claude"), "install Claude Code")
+    check(f"work Claude config at {cfg['claude_config_dir']}", Path(cfg["claude_config_dir"], ".claude.json").exists(),
+          "set claude_config_dir in ferry.json")
+    check("no ANTHROPIC_API_KEY in environment (would bypass Max)", not os.environ.get("ANTHROPIC_API_KEY"),
+          "unset ANTHROPIC_API_KEY")
+    gh = run(["gh", "auth", "status"], check=False)
+    check("gh authenticated", gh.returncode == 0, "gh auth login")
+    check(f"repo at {cfg['repo']}", Path(cfg["repo"], ".git").exists())
+    print(f"  config: {cfg['_source']}")
+    for key in ("lint", "test"):
+        if GATE.get(key):
+            check(f"gate.{key} -> commands.{GATE[key]} defined", GATE[key] in cfg["commands"],
+                  f"add \"{GATE[key]}\" under commands in ferry.json")
+    if RUNNER["type"] == "docker":
+        running = run(["docker", "inspect", "-f", "{{.State.Running}}", RUNNER["container"]],
+                      check=False).stdout.strip()
+        check(f"container '{RUNNER['container']}' running", running == "true",
+              RUNNER.get("start_hint") or "start the container")
+    check("systemd-run available (detached workers)", shutil.which("systemd-run"), "workers fall back to setsid")
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": cfg["claude_config_dir"]}
+    if TRACKER["type"] == "jira":
+        mcp = run(["claude", "mcp", "list"], check=False, env=env, timeout=90)
+        check("Atlassian connector connected", re.search(r"Atlassian.*Connected", mcp.stdout or ""),
+              "connect Atlassian in claude.ai settings → Connectors")
+    sys.exit(0 if ok else 1)
+
+
+def interactive():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] == "_work":
+        work(argv[1])
+        return
+    commands = {"start", "status", "logs", "open", "respond", "resume", "stop", "pr", "done", "cleanup", "queue",
+                "doctor", "init", "setup", "tui"}
+    if argv and argv[0] not in commands and not argv[0].startswith("-"):
+        argv = ["start", *argv]
+    ap = argparse.ArgumentParser(prog="ferry", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("start")
+    p.add_argument("tickets", nargs="+")
+    p.add_argument("--base", help=f"base branch (default {cfg['default_base']}; e.g. the epic branch)")
+    p.add_argument("--reuse-branch", action="store_true", help="build on an existing ticket branch")
+    p.add_argument("--force-repo", action="store_true", help="start even if the ticket looks like it belongs to another repo")
+    p.add_argument("--foreground", action="store_true", help="run in this terminal (debugging)")
+    p.add_argument("--local", action="store_true", help="stop after the commit: no push, no PR")
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true", help="machine-readable overview (used by the bar widget)")
+    p.add_argument("ticket", nargs="?")
+    p = sub.add_parser("logs")
+    p.add_argument("ticket")
+    p.add_argument("-f", "--follow", action="store_true")
+    for name in ("open", "stop", "pr"):
+        sub.add_parser(name).add_argument("ticket")
+    p = sub.add_parser("respond")
+    p.add_argument("ticket")
+    p.add_argument("-m", "--message")
+    p.add_argument("--chat", action="store_true", help="answer inside the ticket's Claude session, then continue")
+    p = sub.add_parser("resume")
+    p.add_argument("ticket")
+    p.add_argument("--skip-review", action="store_true", help="accept remaining review findings and continue")
+    p.add_argument("--push", action="store_true", help="continue a --local ticket: push and open the PR")
+    p.add_argument("--at", metavar="STATE", help="resume at a specific state, e.g. VALIDATING after fixing infra")
+    p.add_argument("--reuse-branch", action="store_true")
+    p.add_argument("--force-repo", action="store_true")
+    p = sub.add_parser("done", help="mark a ticket finished once its PR is merged")
+    p.add_argument("ticket")
+    p.add_argument("--force", action="store_true", help="mark done even if the PR is not merged / not READY_FOR_HUMAN")
+    p = sub.add_parser("cleanup")
+    p.add_argument("ticket")
+    p.add_argument("--force", action="store_true")
+    sub.add_parser("queue")
+    sub.add_parser("doctor")
+    p = sub.add_parser("setup", help="interactive first-run wizard")
+    p.add_argument("--force", action="store_true", help="overwrite an existing ferry.json without asking")
+    p = sub.add_parser("init", help="write ferry.json from an example profile")
+    p.add_argument("--profile", default="generic", help="generic (default) or docker-staging")
+    p.add_argument("--force", action="store_true")
+    sub.add_parser("tui", help="open the terminal dashboard")
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        # `ferry` on its own opens the dashboard; piped or scripted, it prints the help instead.
+        if interactive() and not cfg["_configured"]:
+            args = ap.parse_args(["setup"])  # first run: walk through the setup instead of an empty dashboard
+        elif interactive():
+            os.execv(str(ROOT / "bin" / "ferry-tui"), ["ferry-tui"])
+            return
+        else:
+            ap.print_help()
+            return
+    if not cfg["_configured"] and args.cmd not in ("setup", "init", "doctor", "status"):
+        sys.exit("Ferry is not configured yet. Run `ferry setup` (or `ferry init` to edit a file by hand).")
+    if args.cmd == "queue":
+        sys.exit(subprocess.call([FERRY_RUN, "queue"]))
+    if args.cmd == "tui":
+        os.execv(str(ROOT / "bin" / "ferry-tui"), ["ferry-tui"])
+        return
+    {"start": cmd_start, "status": cmd_status, "logs": cmd_logs, "open": cmd_open, "respond": cmd_respond,
+     "resume": cmd_resume, "stop": cmd_stop, "pr": cmd_pr, "done": cmd_done, "cleanup": cmd_cleanup,
+     "doctor": cmd_doctor, "init": cmd_init, "setup": cmd_setup}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

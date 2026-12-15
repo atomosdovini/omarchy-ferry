@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.atomosdovini.ferry",
+  "name": "Ferry",
+  "version": "0.1.0",
+  "author": "atomosdovini",
+  "license": "MIT",
+  "description": "Tickets to reviewed pull requests with Claude Code. A bar widget shows what is running, waiting for you or ready; click for the themed dashboard.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Ferry",
+    "description": "Ticket pipeline status: running, needs input, ready for review",
+    "category": "Info",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

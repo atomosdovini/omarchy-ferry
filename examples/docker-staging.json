@@ -1,0 +1,150 @@
+{
+  "_comment": "Example: a Rails app in a Docker dev container, shared test DB queue, private gem bundle and a staging copy of every PR. Copy to ferry.json (or merge pieces into the one `ferry setup` wrote) and edit.",
+  "project": {
+    "name": "Acme Rails app",
+    "notes": "A Rails web application. Tests are RSpec; lint is RuboCop. Everything runs in a Docker dev container.",
+    "reviewer_persona": "senior Rails reviewer",
+    "conventions_file": "CLAUDE.md",
+    "ticket_example": "ACME-1234",
+    "repo_id": "acme",
+    "other_repos": [
+      "acme-ios",
+      "acme-android"
+    ],
+    "repo_routing": "\"acme\" is the Rails web app. \"acme-ios\"/\"acme-android\" are the native shells. \"other\" is for work with no code change in these repos."
+  },
+  "repo": "~/code/acme",
+  "worktrees_dir": "~/code/worktrees",
+  "state_dir": "~/.local/state/ferry",
+  "claude_config_dir": "~/.claude",
+  "default_base": "master",
+  "staging_copy": {
+    "base": "staging",
+    "branch_suffix": "-staging",
+    "title_suffix": " (staging)"
+  },
+  "ticket_pattern": "^ACME-\\d+$",
+  "tracker": {
+    "type": "jira",
+    "label": "Jira",
+    "site": "https://your-team.atlassian.net",
+    "cloud_id": "<atlassian cloud id>"
+  },
+  "commit_name": "Your Name",
+  "commit_email": "you@example.com",
+  "copy_files": [
+    ".env.local",
+    ".env.test.local",
+    "config/master.key"
+  ],
+  "runner": {
+    "type": "docker",
+    "container": "acme",
+    "workspace_dir": "~/code",
+    "container_workspace": "/home/dev/workspace",
+    "start_hint": "cd ~/code/acme && make up",
+    "queue": true,
+    "queue_timeout": 480,
+    "queued_env": {
+      "RAILS_ENV": "test"
+    },
+    "private_bundle": {
+      "files": [
+        "Gemfile",
+        "Gemfile.lock"
+      ],
+      "seed_from": "/bundle",
+      "path_env": "BUNDLE_PATH",
+      "mutating_regex": "\\bbundle\\s+(install|update|add|remove|lock|config|clean)\\b"
+    }
+  },
+  "commands": {
+    "rspec": {
+      "run": "bundle exec rspec {args}",
+      "queued": true,
+      "help": "specs. `ferry-run rspec spec/path/to_spec.rb[:line]`. The test database is shared by every ticket, so runs wait in a FIFO queue."
+    },
+    "migrate": {
+      "run": "bin/rails db:migrate",
+      "queued": true,
+      "help": "runs pending migrations against the test DB and regenerates db/structure.sql. Never edit db/structure.sql by hand, and never migrate the development database."
+    },
+    "lint": {
+      "run": "bundle exec rubocop {args}",
+      "queued": false,
+      "help": "rubocop on specific files"
+    },
+    "rubocop": {
+      "run": "bundle exec rubocop {args}",
+      "queued": false,
+      "help": "rubocop on specific files; `ferry-run rubocop -a <files>` autocorrects."
+    },
+    "bundle": {
+      "run": "bundle {args}",
+      "queued": false,
+      "private_bundle": true,
+      "help": "Gemfile changes. This ticket gets its own private gem bundle."
+    }
+  },
+  "gate": {
+    "lint": "lint",
+    "test": "rspec",
+    "lint_description": "`make lint`",
+    "test_map": [
+      {
+        "source": "^app/(.+)\\.rb$",
+        "test": "spec/\\1_spec.rb"
+      },
+      {
+        "source": "^lib/(.+)\\.rb$",
+        "test": "spec/lib/\\1_spec.rb"
+      }
+    ],
+    "test_path_regex": "spec/[\\w/.-]+_spec\\.rb",
+    "test_result_regex": "(\\d+) examples?, (\\d+) failures?",
+    "source_regex": "^(app|lib)/.+\\.rb$",
+    "test_dir": "spec/",
+    "weakened_removed": "^-\\s*(it|scenario|specify|context|describe)\\b|^-.*\\bexpect\\(",
+    "weakened_skips": "^\\+\\s*(xit|xdescribe|xcontext|skip|pending)\\b",
+    "testing_footer": "The full suite runs in CI."
+  },
+  "pr_notes": [
+    {
+      "if_changed": "^Gemfile(\\.next)?(\\.lock)?$",
+      "note": "Gemfile changed: run `bundle install` in your checkout after merging."
+    },
+    {
+      "if_changed": "^db/migrate/",
+      "note": "Adds a migration (db/structure.sql regenerated against the test database)."
+    }
+  ],
+  "guard": {
+    "deny_extra": [
+      "bundle",
+      "bundler",
+      "rails",
+      "rake",
+      "rspec",
+      "rubocop",
+      "gem",
+      "psql",
+      "pg_dump",
+      "pg_restore",
+      "dropdb",
+      "createdb",
+      "redis-cli",
+      "duplo",
+      "duploctl",
+      "lefthook",
+      "mise"
+    ],
+    "container_ok": [
+      "bundle",
+      "bundler",
+      "rails",
+      "rake",
+      "rspec",
+      "rubocop"
+    ]
+  }
+}

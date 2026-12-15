@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "properties": {
+    "key": {"type": "string"},
+    "summary": {"type": "string"},
+    "issue_type": {"type": "string"},
+    "status": {"type": "string"},
+    "priority": {"type": "string"},
+    "parent": {"type": ["object", "null"], "properties": {"key": {"type": "string"}, "summary": {"type": "string"}}},
+    "description": {"type": "string", "description": "The ticket description, copied verbatim as markdown"},
+    "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+    "relevant_comments": {"type": "array", "items": {"type": "object", "properties": {
+      "author": {"type": "string"}, "date": {"type": "string"}, "text": {"type": "string"}},
+      "required": ["author", "text"]}},
+    "linked_issues": {"type": "array", "items": {"type": "object", "properties": {
+      "key": {"type": "string"}, "relation": {"type": "string"}, "summary": {"type": "string"}},
+      "required": ["key"]}},
+    "open_questions": {"type": "array", "items": {"type": "string"},
+      "description": "Grooming questions or ambiguities that the description and comments do not answer"},
+    "target_repo": {"type": "string", "enum": ["main", "other", "unknown"]},
+    "target_repo_reason": {"type": "string"}
+  },
+  "required": ["key", "summary", "issue_type", "description", "acceptance_criteria", "relevant_comments",
+               "open_questions", "target_repo", "target_repo_reason"]
+}

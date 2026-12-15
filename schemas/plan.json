@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "needs_input": {"type": "boolean", "description": "true only for a product/architecture ambiguity that cannot be safely inferred"},
+    "questions": {"type": "array", "items": {"type": "string"}},
+    "plan_markdown": {"type": "string", "description": "What changes, files/components, patterns to follow, tests to add/update, risks, ambiguities and how you resolved them"},
+    "dependency_changes_expected": {"type": "boolean"},
+    "migration_expected": {"type": "boolean"}
+  },
+  "required": ["needs_input", "questions", "plan_markdown", "dependency_changes_expected", "migration_expected"]
+}

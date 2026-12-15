@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "properties": {
+    "tickets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "key": {"type": "string"},
+          "summary": {"type": "string"},
+          "status": {"type": "string"},
+          "priority": {"type": "string"},
+          "issue_type": {"type": "string"},
+          "sprint": {"type": "string"}
+        },
+        "required": ["key", "summary", "status"]
+      }
+    },
+    "error": {"type": "string"}
+  },
+  "required": ["tickets"]
+}

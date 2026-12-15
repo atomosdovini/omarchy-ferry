@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {"type": "string", "enum": ["approve", "changes_requested"]},
+    "summary": {"type": "string"},
+    "acceptance_criteria": {"type": "array", "items": {"type": "object", "properties": {
+      "criterion": {"type": "string"}, "met": {"type": "string", "enum": ["yes", "no", "partially", "not_verifiable"]},
+      "evidence": {"type": "string"}}, "required": ["criterion", "met"]}},
+    "findings": {"type": "array", "items": {"type": "object", "properties": {
+      "severity": {"type": "string", "enum": ["blocker", "major", "minor", "nit"]},
+      "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+      "category": {"type": "string"},
+      "file": {"type": "string"},
+      "line": {"type": "integer"},
+      "title": {"type": "string"},
+      "evidence": {"type": "string", "description": "Concrete reasoning: input/state -> wrong behavior, quoting code"},
+      "suggested_fix": {"type": "string"}},
+      "required": ["severity", "confidence", "category", "title", "evidence"]}}
+  },
+  "required": ["verdict", "summary", "acceptance_criteria", "findings"]
+}
