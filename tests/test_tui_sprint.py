@@ -19,6 +19,7 @@ except ImportError:
     textual = None
 
 CFG = {
+    "sandbox": {"mode": "off"},  # the fake claude of these tests lives in a temp dir
     "ticket_pattern": r"^[A-Z]+-\d+$",
     "state_dir": "/nonexistent-state",
     "claude_config_dir": "/work-claude",

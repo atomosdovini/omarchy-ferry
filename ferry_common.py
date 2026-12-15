@@ -56,6 +56,9 @@ DEFAULTS = {
     # "ticket_pattern" (optional, defaults to the global one), "sprint_jql" (optional)}. A ticket is fetched from the
     # first source whose ticket_pattern matches its key.
     "sources": [],
+    # Process-level isolation of agent sessions (bubblewrap), see ferry_sandbox.py.
+    # mode: "required" (default), "auto" (use when available), "off" (no isolation).
+    "sandbox": {"mode": "required", "ro_binds": [], "rw_binds": [], "keep_runtime_dir": False},
     "max_concurrent": 3,
     "models": {"context": "haiku", "implement": "opus", "review": "opus", "pr_review": "sonnet"},
     "effort": {"implement": "high", "review": "high", "pr_review": "medium"},

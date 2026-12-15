@@ -34,6 +34,7 @@ omarchy plugin add https://github.com/atomosdovini/omarchy-ferry.git --enable
 
 - Omarchy 4
 - `python3`, `git`, [`gh`](https://cli.github.com) (logged in), `claude` ([Claude Code](https://claude.com/claude-code))
+- [`bubblewrap`](https://github.com/containers/bubblewrap) (`bwrap`) for the agent sandbox. Arch: `pacman -S bubblewrap`.
 - The first dashboard start installs [Textual](https://textual.textualize.io) with `pip` into `~/.local/share/ferry/tui-venv`. The versions in `tui/requirements.txt` are exact.
 - Jira access uses the claude.ai Atlassian connector. Ferry never writes to Jira.
 
@@ -154,6 +155,7 @@ other states: NEEDS_INPUT · BLOCKED · FAILED · CANCELLED · PAUSED_USAGE_LIMI
 | `sources` / `tracker` | Ticket sources (`name`, `site`, `cloud_id`, `ticket_pattern`, `sprint_jql`) |
 | `staging_copy` | A second PR with the same commits for a long-lived branch |
 | `claude_config_dir`, `models`, `effort`, `max_*`, `review_enabled` | Claude account and pipeline limits |
+| `sandbox` | `mode` (`required`, `auto`, `off`), `ro_binds`, `rw_binds`, `keep_runtime_dir` |
 | `commit_name`, `commit_email`, `commit_trailer` | Identity of the commits |
 | `runner` | `local` or `docker`, queue, private dependency bundle |
 | `commands` | Commands for `ferry-run <name>`. Use `{args}` and `{base}`. |
@@ -169,26 +171,40 @@ Read this before you use Ferry on a project.
 
 **Threat model**
 - The text of a ticket goes into the prompt of the agent. Treat it as untrusted input.
-- The agent runs with `bypassPermissions`. The guard is the main barrier.
+- The agent runs with `bypassPermissions`. Two layers limit it: a sandbox and a guard.
 
-**What Ferry does**
-- A guard (`hooks/guard.py`) checks every tool call of the agent. It fails closed: any error blocks the call.
-- The guard blocks `git push`, `commit`, `config`, `-c`, `-C` and other write commands. It allows read-only `git` and `gh`.
+**Layer 1: process sandbox (bubblewrap)**
+- Ferry starts every `claude` session inside `bwrap` (`ferry_sandbox.py`).
+- The root file system is read-only. Your home directory is hidden.
+- Read-write paths: the worktree of the ticket, the ticket directory, the Claude config directory, the Ferry queue and bundle directories, a private `/tmp`.
+- Read-only paths: tools in your `PATH`, the Claude binary, Ferry, `ferry.json` and the `.git` of the repository. The git directory of the worktree is writable.
+- Not visible: `~/.ssh`, `~/.config/gh`, `~/.aws`, `~/.gnupg`, other repositories, other tickets, the SSH agent and the desktop bus.
+- The agent has its own PID, IPC and UTS namespaces. The process stops with Ferry.
+- Reviewer and context sessions get a read-only worktree.
+- `sandbox.mode` in `ferry.json`: `required` (default: Ferry refuses to start an agent without the sandbox), `auto` (use it if available), `off` (no isolation, not recommended).
+- Add paths with `sandbox.ro_binds` and `sandbox.rw_binds`.
+- `ferry doctor` and the Settings screen show the sandbox state.
+
+**Layer 2: guard (`hooks/guard.py`)**
+- The guard checks every tool call. It fails closed: any error blocks the call.
+- It allows read-only `git` and `gh`. It blocks `push`, `commit`, `config`, `-c`, `-C` and other write commands.
 - It blocks `sudo`, `systemctl`, `docker`, `ssh` and project tools. Project tools run through `ferry-run`.
-- It blocks writes outside the worktree, `/tmp` and the ticket directory. It also blocks writes to orchestrator files.
-- It blocks inline code for interpreters (`python -c`, `node -e`), variables in command names and connector write actions.
-- The agent environment has no tokens, no cloud keys and no SSH agent (`scrub_env`).
+- It blocks writes outside the worktree, `/tmp` and the ticket directory, and writes to orchestrator files.
+- It blocks inline interpreter code, variables in command names and connector write actions.
+
+**Other measures**
+- The agent environment has no tokens, no cloud keys and no SSH agent.
 - Git hooks never run in the commit and push steps of Ferry.
 - `ferry.json` and the state directory are private to your user (mode 600 and 700).
 - Ticket keys are checked before Ferry uses them as directory names.
-- Pinned `pip` packages. One network lookup for the Jira cloud id (HTTPS, same host only, UUID check).
+- Pinned `pip` packages. One lookup for the Jira cloud id (HTTPS, same host only, id check).
 - Ferry never uses an API key. Claude runs with `CLAUDE_CONFIG_DIR=<claude_config_dir>`.
 
 **Limits**
-- The guard is a best-effort denylist. It is **not a sandbox**.
-- An agent that can run any program can find a way around a denylist.
-- Run Ferry on projects you trust. Use a container, a VM or a separate OS user for stronger isolation.
-- The agent can run `curl` and other network tools. Ferry does not block the network.
+- The sandbox does not isolate the network. Claude, Jira and GitHub need it. The agent can run `curl`.
+- The agent can read the Claude credentials in the Claude config directory. Claude needs them.
+- With `runner.type = docker`, the Docker socket stays reachable. Use rootless Docker for stronger isolation.
+- The guard is a best-effort denylist, not a second sandbox.
 - The PR text contains the Jira summary and the Jira site URL. Do not use Ferry with a public repository and private tickets.
 - `pip` does not check hashes of the pinned packages.
 - The plugin uses `systemd-run --user` to start one worker for each ticket. It uses `setsid` if `systemd-run` is missing.
@@ -201,6 +217,7 @@ Report a security problem through a private GitHub security advisory on this rep
 |---|---|
 | `ferry` | Orchestrator and worker for each ticket (systemd user unit, or `setsid`) |
 | `bin/ferry-run` | The only way agents run project commands |
+| `ferry_sandbox.py` | Bubblewrap sandbox for agent sessions |
 | `hooks/guard.py` | Guard for agent tool calls |
 | `prompts/`, `schemas/` | Prompts and output schemas for each phase |
 | `tui/`, `bin/ferry-tui` | Dashboard. `tui/theme.py` reads the Omarchy theme. |

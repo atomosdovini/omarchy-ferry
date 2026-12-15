@@ -15,6 +15,7 @@ from pathlib import Path
 from string import Template
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import ferry_sandbox
 from ferry_common import ROOT, atlassian_tools, is_ticket  # noqa: E402
 
 SECRET_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
@@ -138,7 +139,10 @@ async def fetch_sprint(cfg):
 async def fetch_source(cfg, src):
     cfg = {**cfg, "tracker": {**cfg["tracker"], **{k: src[k] for k in ("label", "cloud_id", "site") if src.get(k)},
                               "sprint_jql": src.get("sprint_jql") or cfg["tracker"]["sprint_jql"]}}
-    cmd = build_command(cfg)
+    try:
+        cmd = ferry_sandbox.wrap(cfg, build_command(cfg), cwd=str(scratch_dir(cfg)), env_path=build_env(cfg).get("PATH"))
+    except ferry_sandbox.SandboxError as exc:
+        raise SprintError(str(exc))
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd, cwd=str(scratch_dir(cfg)), env=build_env(cfg), stdin=asyncio.subprocess.DEVNULL,

@@ -40,6 +40,7 @@ from pathlib import Path
 from string import Template
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ferry_sandbox  # noqa: E402
 from ferry_common import (  # noqa: E402
     PROTECTED_BRANCHES, ROOT, atlassian_tools, config_path, ensure_private_dir, scrub_env, write_private, source_for, sources, dep_files_changed, git, is_ticket, load_config,
     merge_base, pid_alive, read_state, run, ticket_dir,
@@ -275,6 +276,12 @@ def claude(t, role, text, *, kind, out_schema=None, session=None, max_turns=100,
     runs.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     out_path, err_path = runs / f"{stamp}-{role}.json", runs / f"{stamp}-{role}.err"
+    try:
+        cmd = ferry_sandbox.wrap(
+            cfg, cmd, cwd=cwd, writable_cwd=(kind == "implementer"), rw=[t.dir] if kind == "implementer" else [],
+            ro=[t.worktree, t.dir] if kind != "implementer" else [], env_path=claude_env(t).get("PATH"))
+    except ferry_sandbox.SandboxError as exc:
+        raise ClaudeError(str(exc))
     with open(out_path, "w") as out, open(err_path, "w") as err:
         proc = subprocess.Popen(cmd, cwd=cwd, env=claude_env(t), stdin=subprocess.DEVNULL,
                                 stdout=out, stderr=err, start_new_session=True)
@@ -1511,6 +1518,11 @@ def cmd_doctor(_args):
                       check=False).stdout.strip()
         check(f"container '{RUNNER['container']}' running", running == "true",
               RUNNER.get("start_hint") or "start the container")
+    mode = ferry_sandbox.settings(cfg)["mode"]
+    check(f"agent sandbox (bubblewrap, mode {mode})", mode == "off" or ferry_sandbox.available(),
+          "install bubblewrap (Arch: pacman -S bubblewrap), or set sandbox.mode to auto/off in ferry.json")
+    if mode == "off":
+        print("! sandbox.mode is off: agent sessions run without isolation.")
     check("systemd-run available (detached workers)", shutil.which("systemd-run"), "workers fall back to setsid")
     env = {**os.environ, "CLAUDE_CONFIG_DIR": cfg["claude_config_dir"]}
     if any(src["type"] == "jira" for src in sources(cfg)) or TRACKER["type"] == "jira":

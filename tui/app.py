@@ -21,6 +21,7 @@ from textual.widgets.selection_list import Selection
 
 from . import theme
 import ferry_common as fc
+import ferry_sandbox
 from .sprint import SprintError, fetch_sprint, mark_known
 from .data import (
     STAGES, LogTail, TicketView, age, artifact_mtime, latest_review_name, load_config_for_tui, load_tickets,
@@ -390,6 +391,10 @@ class SettingsModal(ModalScreen):
                                          ("   Enter: change", ACCENT)), id="claude"))
         rows.append(Option(Text.assemble(("  github   ", DIM), (a.get("github") or "not signed in", FG),
                                          ("" if a.get("github") else "   run: gh auth login", DIM)), disabled=True))
+        mode = ferry_sandbox.settings(self.cfg)["mode"]
+        live = mode != "off" and ferry_sandbox.available()
+        rows.append(Option(Text.assemble(("  sandbox  ", DIM), ("on (bubblewrap)" if live else "OFF", TONES["ok"] if live else TONES["bad"]),
+                                         ("" if live else "   agents run without isolation. Install bubblewrap.", DIM)), disabled=True))
         rows.append(Option(Text(""), disabled=True))
         rows.append(Option(Text("TICKET SOURCES", f"bold {MUTED}"), disabled=True))
         for i, src in enumerate(fc.sources(self.cfg)):
