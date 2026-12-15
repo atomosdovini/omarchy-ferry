@@ -4,12 +4,34 @@ Ferry carries tickets across: it takes tracker tickets from a ticket ID to a rev
 using headless [Claude Code](https://claude.com/claude-code) sessions. Automation stops at **READY_FOR_HUMAN**:
 nothing here merges, approves, deploys, or pushes anything except the ticket's own branch.
 
+![Ferry: the bar widget, the themed dashboard, settings and four themes](preview.png)
+
 This is an [Omarchy](https://omarchy.org) plugin: a **bar widget** shows what is running, what waits for your answer
 and what is ready for review; clicking it opens a **dashboard that wears your current Omarchy theme**.
 
 ```
-ferry  ▸ 2  ◆ 1  ✓ 1        running · needs your answer · ready for review   (▲ = stalled or failed)
+ferry  ▸ 2  ◆ 1  ✓ 2  ▲ 2        running · needs your answer · ready for review · stalled or failed
 ```
+
+- **Bar widget** with live counts and a tooltip listing every ticket. Horizontal and vertical bars.
+- **Dashboard** sorted by urgency, with a pipeline stepper, live log, plan, context and review tabs.
+- **Follows your theme:** colours come from the active Omarchy theme (light ones too) and switch live.
+- **Accounts and sources at a glance:** the Claude account and plan, the GitHub login and every ticket source.
+- **Settings (`S`)**: switch Claude account, add or remove Jira sources by pasting a URL.
+- **Guided setup** (`ferry setup`) that detects your stack, and a **demo mode** (`E` in the dashboard) with example
+  tickets, so you can see everything before connecting anything.
+- **Human in charge:** it stops at READY_FOR_HUMAN. It never merges, approves or deploys, and pushes only the ticket's own branch.
+
+<p align="center">
+  <img src="docs/shots/tokyo-night.png" width="49%" alt="Dashboard on Tokyo Night">
+  <img src="docs/shots/settings.png" width="49%" alt="Settings: accounts and ticket sources">
+</p>
+<p align="center">
+  <img src="docs/shots/catppuccin-latte.png" width="24%" alt="catppuccin-latte">
+  <img src="docs/shots/gruvbox.png" width="24%" alt="gruvbox">
+  <img src="docs/shots/rose-pine.png" width="24%" alt="rose-pine">
+  <img src="docs/shots/nord.png" width="24%" alt="nord">
+</p>
 
 ## Install
 
@@ -33,10 +55,28 @@ Requirements: Omarchy 4, `python3`, `git`, [`gh`](https://cli.github.com) (authe
 `~/.local/share/ferry/tui-venv` on first run. The sprint picker and ticket fetching use the claude.ai Atlassian
 connector (Jira); ferry never writes to your tracker.
 
+Try it without connecting anything: press `E` in the dashboard, or run `ferry demo` (`ferry demo on` also puts demo
+tickets in the bar widget; `ferry demo off` goes back).
+
 ```bash
 omarchy plugin update io.github.atomosdovini.ferry     # update
-omarchy plugin remove io.github.atomosdovini.ferry     # remove (your ferry.json and ticket state are kept)
+omarchy plugin remove io.github.atomosdovini.ferry     # remove the plugin
 ```
+
+### What it writes, and how to remove everything
+
+Nothing outside these locations, and only when you ask for it (`ferry setup`, a ticket, settings):
+
+| Path | What |
+|---|---|
+| `~/.config/ferry/ferry.json` | your configuration (never overwritten without asking) |
+| `~/.local/state/ferry/` (or your `state_dir`) | ticket state and logs |
+| `~/.local/share/ferry/tui-venv/` | the dashboard's Python environment (Textual) |
+| `~/.local/bin/ferry`, `ferry-run`, `ferry-tui` | symlinks, only if you accept them in the setup |
+| `~/ferry/worktrees/` (or your `worktrees_dir`) | git worktrees, one per ticket |
+
+To clean up after removing the plugin: `rm -rf ~/.config/ferry ~/.local/state/ferry ~/.local/share/ferry`,
+delete the three symlinks, and `ferry cleanup TICKET` any ticket worktrees first.
 
 ## Use
 

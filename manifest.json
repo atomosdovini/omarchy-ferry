@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "author": "atomosdovini",
   "license": "MIT",
-  "description": "Tickets to reviewed pull requests with Claude Code. A bar widget shows what is running, waiting for you or ready; click for the themed dashboard.",
+  "description": "Tickets to reviewed pull requests with Claude Code. Bar widget with live counts, a dashboard in your Omarchy theme, guided setup and a demo mode.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
   "barWidget": {
