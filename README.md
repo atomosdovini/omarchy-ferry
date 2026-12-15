@@ -140,7 +140,7 @@ other states: NEEDS_INPUT · BLOCKED · FAILED · CANCELLED · PAUSED_USAGE_LIMI
 - Click: open the dashboard. Middle or right click: refresh.
 - It works on horizontal and vertical bars.
 - Change the interval: `omarchy bar set io.github.atomosdovini.ferry interval 10` (3–300 seconds).
-- It runs only `ferry status --json` (local files, no network) and `omarchy-launch-tui`.
+- It runs only `ferry status --json` (local files, no network) and `omarchy-launch-or-focus-tui` (one dashboard window; a second click focuses it).
 
 ## Configuration
 

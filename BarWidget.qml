@@ -47,10 +47,17 @@ BarWidget {
     return lines.join("\n")
   }
 
+  property double lastOpen: 0
+
+  // One dashboard only: focus the open window instead of starting another.
+  // The time check stops a fast double click before the window exists.
   function open() {
     if (!safeDir || !root.bar) return
+    var now = Date.now()
+    if (now - lastOpen < 1500) return
+    lastOpen = now
     var ferry = "'" + dir + "/ferry'"
-    root.bar.run("omarchy-launch-tui " + ferry + (configured ? " tui" : " setup"))
+    root.bar.run("omarchy-launch-or-focus-tui --app-id=io.github.atomosdovini.ferry " + ferry + (configured ? " tui" : " setup"))
   }
 
   function refresh() {
